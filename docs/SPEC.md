@@ -1,17 +1,23 @@
-# zk-mcp: Zettelkasten MCP Server 設計書
+# zk-mcp: Zettelkasten MCP Server 設計書 v2
 
 ## 概要
 
-`zk-mcp` は [zk-org/zk](https://github.com/zk-org/zk) のナレッジベースを Claude Desktop / Claude Code から透過的に利用するための MCP (Model Context Protocol) サーバー。Rust で実装し、stdio トランスポートで動作する。
+`zk-mcp` は [zk-org/zk](https://github.com/zk-org/zk) のナレッジベースを
+Claude Desktop / Claude Code から透過的に利用するための MCP サーバー。
+Rust で実装し、stdio トランスポートで動作する。
 
 ## ゴール
 
 Claude が以下を自然にできるようにする：
 
-1. **検索・参照** — 過去ノートの全文検索、タグ検索、日付範囲フィルタ
-2. **作成・追記** — 新規ノート作成、既存ノートへの追記
-3. **タグブラウジング** — タグ一覧取得、タグ別ノート一覧
-4. **コンテキスト注入** — 会話に関連するナレッジを自動的に引き出す
+1. **検索・参照** — 全文検索、タグ検索、日付範囲フィルタ、バックリンク表示
+2. **作成・追記** — 新規ノート作成（タグ正規化付き）、既存ノートへの追記
+3. **タグブラウジング** — タグ一覧、タグ統計、共起分析
+4. **コンテキスト注入** — プロジェクトに応じた関連ナレッジの自動提示
+5. **会話→ナレッジ変換** — Claude との対話内容をノートとして蓄積
+6. **ノートブック管理** — スタブ検出、孤立ノート、ハウスキーピング
+
+---
 
 ## アーキテクチャ
 
@@ -21,38 +27,42 @@ Claude が以下を自然にできるようにする：
 │  / Claude Code   │                          │  (Rust bin)  │
 └─────────────────┘                          └──────┬───────┘
                                                      │
-                                          ┌──────────┴──────────┐
-                                          │                     │
-                                    ┌─────▼─────┐       ┌──────▼──────┐
-                                    │  zk CLI   │       │  直接FS読み書き │
-                                    │ (検索/一覧) │       │  (ノート本文)  │
-                                    └───────────┘       └─────────────┘
-                                          │
-                                    ┌─────▼─────┐
-                                    │  SQLite   │
-                                    │  (zk DB)  │
-                                    └───────────┘
+                                    ┌────────────────┼────────────────┐
+                                    │                │                │
+                              ┌─────▼─────┐   ┌─────▼──────┐  ┌─────▼─────┐
+                              │  zk CLI   │   │  tokio::fs  │  │  Config   │
+                              │ 検索/タグ   │   │  読み書き    │  │  TOML     │
+                              └─────┬─────┘   └─────┬──────┘  └───────────┘
+                                    │               │
+                              ┌─────▼───────────────▼─────┐
+                              │  notebook/                │
+                              │  Markdown + YAML + SQLite │
+                              └───────────────────────────┘
 ```
 
 ### 方針
 
-- **zk CLI ラッパー**: 検索・フィルタ・タグ一覧など複雑なクエリは `zk list` を活用
-- **直接ファイルアクセス**: ノート本文の読み書きは `tokio::fs` で直接実行（CLIのオーバーヘッド回避）
-- **新規作成**: `zk new` を使ってテンプレート機能を活かす
+- **zk CLI ラッパー**: 検索・フィルタ・タグ一覧・リンク解析は `zk list` を活用
+- **直接ファイルアクセス**: ノート本文の読み書きは `tokio::fs` で実行
+- **新規作成**: `zk new` でテンプレート機能を活かす
+- **タグパイプライン**: 正規化→エイリアス→バリデーションの3段処理
+
+---
 
 ## 技術スタック
 
 | コンポーネント | 選択 | 理由 |
 |---|---|---|
-| MCP SDK | `rmcp` (公式 Rust SDK) | modelcontextprotocol 公式、`#[tool]` マクロ対応 |
+| MCP SDK | `rmcp` (公式 Rust SDK) | modelcontextprotocol 公式、`#[tool]` マクロ |
 | async runtime | `tokio` | rmcp の依存 |
 | CLI実行 | `tokio::process::Command` | zk コマンドの非同期実行 |
 | FS操作 | `tokio::fs` | ノート読み書き |
 | シリアライズ | `serde` / `serde_json` | JSON-RPC、frontmatter パース |
-| frontmatter パース | `gray_matter` or 自前 | YAML frontmatter 抽出 |
+| ファジーマッチ | `strsim` | Jaro-Winkler、レーベンシュタイン |
+| 設定 | `toml` | config.toml パース |
 | エラー処理 | `anyhow` / `thiserror` | |
 
-### Cargo.toml (想定)
+### Cargo.toml
 
 ```toml
 [package]
@@ -67,270 +77,300 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1"
 anyhow = "1"
+thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
+strsim = "0.11"
+toml = "0.8"
 ```
+
+---
 
 ## MCP Tools 設計
 
-### 1. `search_notes` — 全文検索
+### Core Tools (Phase 1)
 
-ノートの全文検索。zk の FTS エンジンを活用。
+#### 1. `search_notes` — 全文検索
 
-```json
-{
-  "name": "search_notes",
-  "description": "ナレッジベースのノートを全文検索する。キーワード、フレーズ、FTS演算子(OR, NOT)に対応。",
-  "inputSchema": {
-    "type": "object",
-    "properties": {
-      "query": {
-        "type": "string",
-        "description": "検索クエリ。FTS構文対応 (例: 'rust OR typescript', 'title: playcanvas')"
-      },
-      "tag": {
-        "type": "string",
-        "description": "タグでフィルタ (例: 'dev', 'music, production')"
-      },
-      "created_after": {
-        "type": "string",
-        "description": "作成日フィルタ (例: 'last week', '2026-03-01')"
-      },
-      "created_before": {
-        "type": "string",
-        "description": "作成日上限フィルタ"
-      },
-      "limit": {
-        "type": "integer",
-        "description": "最大件数 (デフォルト: 20)",
-        "default": 20
-      },
-      "sort": {
-        "type": "string",
-        "description": "ソート基準 (created, modified, title, relevance, random)",
-        "default": "relevance"
-      }
-    },
-    "required": ["query"]
+```
+入力: query (FTS構文), tag?, created_after?, created_before?, limit?, sort?
+実装: zk list --match "{query}" --tag "{tag}" --format json --limit {limit}
+```
+
+#### 2. `read_note` — ノート本文読み取り
+
+```
+入力: path, include_backlinks? (default: true)
+実装: tokio::fs::read_to_string + frontmatter パース
+      + zk list --link-to "{path}" でバックリンク取得
+出力: { content, frontmatter, backlinks: [{ path, title }] }
+```
+
+バックリンク付きで返すことで、Claude がノートのネットワーク構造を理解できる。
+
+#### 3. `list_notes` — ノート一覧
+
+```
+入力: path?, tag?, created_after?, created_before?, sort?, limit?, orphan?
+実装: zk list --format json {options}
+```
+
+#### 4. `list_tags` — タグ一覧
+
+```
+入力: sort? (name | count)
+実装: zk tag list --format json --sort {sort}
+```
+
+### Write Tools (Phase 2)
+
+#### 5. `create_note` — 新規ノート作成（タグパイプライン付き）
+
+```
+入力: title, content, tags?, group?
+処理: tags → TagPipeline (正規化→エイリアス→バリデーション)
+      → zk new --title "{title}" --group {group}
+      → tokio::fs::write で本文書き込み
+出力: {
+    created_path,
+    tags: { accepted, needs_review, new_tags, transformations }
   }
-}
 ```
 
-**実装**: `zk list --match "{query}" --tag "{tag}" --created-after "{created_after}" --format json --limit {limit} --sort {sort}`
+#### 6. `append_note` — 既存ノートに追記
 
-### 2. `read_note` — ノート本文読み取り
+```
+入力: path, content
+実装: tokio::fs::OpenOptions (append)
+```
 
-```json
-{
-  "name": "read_note",
-  "description": "指定パスのノート本文を取得する。frontmatter のメタデータも含む。",
-  "inputSchema": {
-    "type": "object",
-    "properties": {
-      "path": {
-        "type": "string",
-        "description": "ノートのパス (例: 'journal/2026/03/18/1315.md') またはパスプレフィックス"
-      }
-    },
-    "required": ["path"]
+#### 7. `get_recent_notes` — 最近のノート
+
+```
+入力: period? ("today", "last 3 days", "this week"), limit?
+実装: zk list --created-after "{period}" --sort created- --limit {limit}
+```
+
+### Analysis Tools (Phase 3)
+
+#### 8. `get_backlinks` — バックリンク・関連ノート
+
+```
+入力: path
+実装: zk list --link-to "{path}" (被リンク)
+      + zk list --linked-by "{path}" (発リンク)
+出力: {
+    linked_from: [{ path, title, context_snippet }],
+    links_to: [{ path, title }],
+    related_count: N
   }
-}
 ```
 
-**実装**: `tokio::fs::read_to_string` で直接読み取り + frontmatter パース
+`read_note` の `include_backlinks` とは別に、リンクグラフの詳細分析用に独立ツールとしても提供。
 
-### 3. `list_notes` — ノート一覧
+#### 9. `notebook_health` — ノートブックヘルスチェック
 
-```json
-{
-  "name": "list_notes",
-  "description": "条件に基づいてノート一覧を取得する。パス、タグ、日付でフィルタ可能。",
-  "inputSchema": {
-    "type": "object",
-    "properties": {
-      "path": {
-        "type": "string",
-        "description": "ディレクトリパス (例: 'journal/2026/03')"
-      },
-      "tag": {
-        "type": "string",
-        "description": "タグフィルタ"
-      },
-      "created_after": { "type": "string" },
-      "created_before": { "type": "string" },
-      "sort": {
-        "type": "string",
-        "default": "created-"
-      },
-      "limit": {
-        "type": "integer",
-        "default": 30
-      },
-      "orphan": {
-        "type": "boolean",
-        "description": "リンクされていない孤立ノートのみ表示"
-      }
-    }
+```
+入力: checks? (stubs | orphans | tagless | broken_links)
+実装:
+  stubs:    zk list --format '{{word-count}}\t{{path}}' | filter < 50 words
+  orphans:  zk list --orphan
+  tagless:  zk list --tagless
+  broken:   zk list でリンク先が存在しないものを検出
+出力: {
+    stubs: [{ path, title, word_count }],
+    orphans: [{ path, title, created }],
+    tagless: [{ path, title }],
+    broken_links: [{ source, target }]
   }
-}
 ```
 
-**実装**: `zk list --format json --sort {sort} --limit {limit} {path}`
+#### 10. `tag_stats` — タグ統計・ナレッジマップ
 
-### 4. `list_tags` — タグ一覧
-
-```json
-{
-  "name": "list_tags",
-  "description": "ナレッジベースの全タグとその使用回数を取得する。",
-  "inputSchema": {
-    "type": "object",
-    "properties": {
-      "sort": {
-        "type": "string",
-        "description": "ソート (name, count)",
-        "default": "name"
-      }
-    }
+```
+入力: period?, top_n?
+実装:
+  - zk tag list でタグ別カウント
+  - zk list --tag "{tag}" --format json で時系列集計
+  - タグ共起: 同一ノートに含まれるタグペアをカウント
+出力: {
+    total_notes: N,
+    total_tags: N,
+    top_tags: [{ tag, count }],
+    recent_trend: [{ tag, count, period }],
+    co_occurrence: [{ tag_a, tag_b, count }]
   }
-}
 ```
 
-**実装**: `zk tag list --format json --sort {sort}`
-
-### 5. `create_note` — 新規ノート作成
-
-```json
-{
-  "name": "create_note",
-  "description": "新規ノートを作成する。zkのテンプレートシステムを活用。",
-  "inputSchema": {
-    "type": "object",
-    "properties": {
-      "title": {
-        "type": "string",
-        "description": "ノートタイトル"
-      },
-      "content": {
-        "type": "string",
-        "description": "ノート本文 (Markdown)"
-      },
-      "tags": {
-        "type": "array",
-        "items": { "type": "string" },
-        "description": "付与するタグ"
-      },
-      "group": {
-        "type": "string",
-        "description": "ノートグループ/ディレクトリ (例: 'journal')",
-        "default": "journal"
-      }
-    },
-    "required": ["title", "content"]
-  }
-}
-```
-
-**実装**: `zk new --title "{title}" --group {group} --print-path` → パス取得 → `tokio::fs::write` で本文書き込み
-
-### 6. `append_note` — 既存ノートに追記
-
-```json
-{
-  "name": "append_note",
-  "description": "既存ノートの末尾にコンテンツを追記する。",
-  "inputSchema": {
-    "type": "object",
-    "properties": {
-      "path": {
-        "type": "string",
-        "description": "追記先ノートのパス"
-      },
-      "content": {
-        "type": "string",
-        "description": "追記する内容 (Markdown)"
-      }
-    },
-    "required": ["path", "content"]
-  }
-}
-```
-
-**実装**: `tokio::fs::OpenOptions` で append モード
-
-### 7. `get_recent_notes` — 最近のノート取得
-
-```json
-{
-  "name": "get_recent_notes",
-  "description": "最近作成・更新されたノートを取得する。今日のジャーナルや直近の作業メモの確認に便利。",
-  "inputSchema": {
-    "type": "object",
-    "properties": {
-      "period": {
-        "type": "string",
-        "description": "期間 (例: 'today', 'last 3 days', 'this week')",
-        "default": "today"
-      },
-      "limit": {
-        "type": "integer",
-        "default": 10
-      }
-    }
-  }
-}
-```
-
-**実装**: `zk list --created-after "{period}" --sort created- --limit {limit} --format json`
-
-## MCP Resources 設計
-
-ノートブックの構造を Resources として公開し、Claude がブラウジングできるようにする。
+#### 11. `find_related_context` — プロジェクトコンテキスト検索
 
 ```
-zk://tags                → タグ一覧
-zk://tags/{tag_name}     → 特定タグのノート一覧
-zk://recent              → 最近のノート
-zk://journal/today       → 今日のジャーナルエントリ
-zk://note/{path}         → 特定ノートの内容
+入力: keywords[] (プロジェクト名、依存名、技術名など)
+実装: keywords を OR で zk list --match に渡す
+      + 結果をスコアリング (一致キーワード数 × ノートの新しさ)
+出力: [{ path, title, relevance_score, matching_keywords, snippet }]
 ```
 
-## MCP Prompts 設計
+Claude Code 連携時に、Cargo.toml のパッケージ名や依存から
+自動的にキーワードを抽出して呼び出す想定。
 
-よく使うワークフローを Prompts として定義：
+---
 
-### `daily_review`
-「今日のノートを要約し、未完了のタスクを抽出して」
+## タグパイプライン
 
-### `knowledge_lookup`
-「{topic} に関する過去のナレッジを探して関連情報をまとめて」
+(別紙 zk-mcp-tags-design.md の内容を統合)
 
-### `note_from_conversation`
-「この会話の内容をzkノートとしてまとめて保存して」
+### 処理フロー
 
-## 設定
+```
+入力タグ → Normalizer → Alias Map → Validator → 結果
+```
 
-`~/.config/zk-mcp/config.toml` で管理：
+### Normalizer (正規化ルール)
+
+| ルール | 変換例 | デフォルト |
+|---|---|---|
+| Lowercase | `TypeScript` → `typescript` | ON |
+| HyphenSeparator | `audio plugin` → `audio-plugin` | ON |
+| CollapseHyphens | `audio--plugin` → `audio-plugin` | ON |
+| TrimDelimiters | `-rust-` → `rust` | ON |
+| NormalizeHierarchy | `dev//rust/` → `dev/rust` | ON |
+
+### Alias Map (表記揺れ統一)
 
 ```toml
-# zk ノートブックのルートパス
-notebook_dir = "~/notebook"
-
-# zk バイナリのパス (省略時は PATH から検索)
-# zk_bin = "/usr/local/bin/zk"
-
-# zk list の出力フォーマット
-# list_format = "{{path}}\t{{title}}\t{{tags}}\t{{created}}"
-
-# 検索結果のデフォルト上限
-default_limit = 20
-
-# ノート本文を返す際の最大文字数 (トークン節約)
-max_content_length = 10000
+[tags.aliases]
+typescript = "ts"
+javascript = "js"
+csharp = "c-sharp"
+golang = "go"
+neovim = "nvim"
+bitwig-studio = "bitwig"
 ```
 
-## Claude Desktop 設定
+### Validator (ファジーマッチ)
 
-`~/Library/Application Support/Claude/claude_desktop_config.json`:
+- Jaro-Winkler (閾値 0.85) でメイン判定
+- レーベンシュタインでタイポ検出補助
+- 階層タグの親存在チェック、深さ制限 (max 3)
+- 結果: `accepted` / `needs_review` (候補付き) / `new_tag` (警告)
+
+---
+
+## MCP Resources
+
+```
+zk://tags                  → タグ一覧 + 使用回数
+zk://tags/{tag_name}       → 特定タグのノート一覧
+zk://recent                → 最近のノート (今日〜1週間)
+zk://recent/today          → 今日のジャーナルエントリ
+zk://note/{path}           → 特定ノートの内容
+zk://health                → ノートブックヘルスサマリー
+zk://stats                 → タグ統計サマリー
+```
+
+---
+
+## MCP Prompts
+
+### `daily_review`
+**説明**: 今日のノートを要約し、未完了タスクを抽出
+**流れ**:
+1. `get_recent_notes(period: "today")` でノート取得
+2. 各ノートの内容を読み取り
+3. タスク・決定事項・学びを構造化して提示
+
+### `knowledge_lookup`
+**説明**: 特定トピックの過去ナレッジを横断検索
+**引数**: topic (string)
+**流れ**:
+1. `search_notes(query: topic)` で全文検索
+2. 上位結果の `get_backlinks` でリンクネットワークを辿る
+3. 関連情報を統合して提示
+
+### `note_from_conversation`
+**説明**: 現在の会話内容を構造化してzkノートに保存
+**流れ**:
+1. Claude が会話から以下を抽出:
+   - 決定事項 (decisions)
+   - 学んだこと (learnings)
+   - 未解決の問い (open_questions)
+   - 参考リンク (references)
+2. タグを自動推定 → TagPipeline で正規化
+3. `create_note` でノート作成
+4. 関連する既存ノートへのリンクを提案
+
+### `weekly_retrospective`
+**説明**: 週間の活動を振り返り、ナレッジの成長を可視化
+**流れ**:
+1. `get_recent_notes(period: "this week")`
+2. `tag_stats(period: "this week")`
+3. `notebook_health(checks: ["stubs", "orphans"])`
+4. 週のテーマ、成果、来週の注力ポイントをまとめる
+
+### `project_context`
+**説明**: 現在のプロジェクトに関連するナレッジをロード
+**引数**: project_keywords[] (自動検出 or 手動指定)
+**流れ**:
+1. `find_related_context(keywords)` で関連ノート検索
+2. 上位5件の内容を読み取り
+3. プロジェクトに関連するコンテキストとして提示
+
+---
+
+## 設定ファイル
+
+`~/.config/zk-mcp/config.toml`
+
+```toml
+[general]
+# zk ノートブックのルートパス
+notebook_dir = "~/notebook"
+# zk バイナリのパス (省略時は PATH から検索)
+# zk_bin = "/usr/local/bin/zk"
+# 検索結果のデフォルト上限
+default_limit = 20
+# ノート本文を返す際の最大文字数 (トークン節約)
+max_content_length = 10000
+# read_note でバックリンクを自動取得
+auto_backlinks = true
+
+[tags]
+# 正規化ルール
+normalize_lowercase = true
+normalize_hyphen_separator = true
+normalize_collapse_hyphens = true
+normalize_trim_delimiters = true
+normalize_hierarchy = true
+# バリデーション
+similarity_threshold = 0.85
+max_hierarchy_depth = 3
+warn_on_new_tag = true
+
+[tags.aliases]
+typescript = "ts"
+javascript = "js"
+csharp = "c-sharp"
+golang = "go"
+neovim = "nvim"
+bitwig-studio = "bitwig"
+
+[health]
+# スタブ判定の最小ワード数
+stub_threshold_words = 50
+# ヘルスチェックのキャッシュ秒数
+cache_ttl_secs = 300
+
+[context]
+# find_related_context のデフォルトキーワード
+# (Claude Code 連携時に自動追加される)
+default_keywords = []
+# 関連ノートの最大取得数
+max_related_notes = 10
+```
+
+---
+
+## Claude Desktop 設定
 
 ```json
 {
@@ -346,45 +386,69 @@ max_content_length = 10000
 }
 ```
 
-## zk list JSON フォーマット
+---
 
-`zk list --format json` が使えない場合のカスタムフォーマット：
+## Claude Code 連携
 
-```bash
-zk list --quiet --format '{"path":"{{path}}","title":"{{title}}","tags":"{{tags}}","created":"{{created}}","modified":"{{modified}}","word_count":{{word-count}}}' --delimiter '\n'
+### CLAUDE.md テンプレート
+
+`zk-mcp init-claude` コマンドで以下を生成:
+
+```markdown
+## ナレッジベース (zk)
+
+zk-mcp を通じてナレッジベースにアクセスできます。
+
+### 使い方
+- 過去の設計判断や技術メモを探す → search_notes
+- 新しい知見を記録する → create_note (タグ自動正規化あり)
+- 今日の作業ログを確認 → get_recent_notes
+- プロジェクト関連のナレッジをロード → find_related_context
+- 会話の内容をノートに保存 → note_from_conversation prompt
+
+### ノート構造
+- パス: journal/YYYY/MM/DD/HHMM.md
+- フォーマット: YAML frontmatter + Markdown
+- タグ: 小文字、ハイフン区切り、スラッシュ階層 (dev/rust)
+
+### 注意
+- create_note の戻り値に needs_review があればユーザーに確認を取る
+- 新規タグ作成時は既存タグとの重複を確認する
 ```
 
-→ 1行1JSON で出力 → Rust側で行ごとにパース
+### .mcp.json (Claude Code プロジェクト設定)
 
-## 実装フェーズ
+```json
+{
+  "mcpServers": {
+    "zk": {
+      "command": "/path/to/zk-mcp",
+      "args": ["--notebook", "/path/to/notebook"]
+    }
+  }
+}
+```
 
-### Phase 1: MVP (検索 + 読み取り) — 1-2日
+---
 
-- [ ] プロジェクトスキャフォルド (rmcp + tokio)
-- [ ] `ZkRunner` 構造体: zk CLI 実行のラッパー
-- [ ] `search_notes` ツール実装
-- [ ] `read_note` ツール実装
-- [ ] `list_tags` ツール実装
-- [ ] stdio トランスポート + Claude Desktop 接続テスト
+## zk list 出力フォーマット
 
-### Phase 2: 書き込み + ブラウジング — 1-2日
+zk が JSON 出力に対応していないため、カスタムフォーマットを使用:
 
-- [ ] `create_note` ツール実装
-- [ ] `append_note` ツール実装
-- [ ] `list_notes` ツール実装
-- [ ] `get_recent_notes` ツール実装
-- [ ] Resources 実装 (tags, recent)
+```bash
+# 検索結果用
+zk list --quiet --format '{"path":"{{path}}","title":"{{title}}","tags":"{{tags}}","created":"{{created}}","modified":"{{modified}}","word_count":{{word-count}}}' --delimiter '\n'
 
-### Phase 3: Prompts + 設定 — 1日
+# バックリンク用
+zk list --link-to "{path}" --quiet --format '{"path":"{{path}}","title":"{{title}}"}' --delimiter '\n'
 
-- [ ] Prompts 実装 (daily_review, knowledge_lookup, note_from_conversation)
-- [ ] 設定ファイル対応 (config.toml)
-- [ ] エラーハンドリング強化
+# ヘルスチェック用
+zk list --quiet --format '{{word-count}}\t{{path}}\t{{title}}' --delimiter '\n'
+```
 
-### Phase 4: Claude Code 統合 — 1日
+Rust 側で行ごとにパースし、構造体にデシリアライズする。
 
-- [ ] CLAUDE.md テンプレート生成コマンド
-- [ ] `.mcp.json` 生成コマンド (Claude Code のプロジェクト設定)
+---
 
 ## クレート構造
 
@@ -392,65 +456,118 @@ zk list --quiet --format '{"path":"{{path}}","title":"{{title}}","tags":"{{tags}
 zk-mcp/
 ├── Cargo.toml
 ├── src/
-│   ├── main.rs           # エントリポイント、CLI引数パース、サーバー起動
-│   ├── server.rs         # MCP ServerHandler 実装
+│   ├── main.rs              # エントリポイント、CLI引数、サーバー起動
+│   ├── server.rs            # MCP ServerHandler 実装
+│   │
 │   ├── tools/
-│   │   ├── mod.rs
-│   │   ├── search.rs     # search_notes
-│   │   ├── read.rs       # read_note
-│   │   ├── list.rs       # list_notes, get_recent_notes
-│   │   ├── tags.rs       # list_tags
-│   │   ├── create.rs     # create_note
-│   │   └── append.rs     # append_note
+│   │   ├── mod.rs           # Tool 登録
+│   │   ├── search.rs        # search_notes
+│   │   ├── read.rs          # read_note (バックリンク付き)
+│   │   ├── list.rs          # list_notes, get_recent_notes
+│   │   ├── tags.rs          # list_tags
+│   │   ├── create.rs        # create_note (タグパイプライン統合)
+│   │   ├── append.rs        # append_note
+│   │   ├── backlinks.rs     # get_backlinks
+│   │   ├── health.rs        # notebook_health
+│   │   ├── stats.rs         # tag_stats
+│   │   └── context.rs       # find_related_context
+│   │
+│   ├── tags/
+│   │   ├── mod.rs           # TagPipeline (統合)
+│   │   ├── normalizer.rs    # 正規化ルール
+│   │   ├── alias.rs         # エイリアスマップ
+│   │   └── validator.rs     # バリデーション + ファジーマッチ
+│   │
 │   ├── resources/
-│   │   ├── mod.rs
-│   │   └── templates.rs  # Resource URI handlers
+│   │   ├── mod.rs           # Resource 登録
+│   │   └── handlers.rs      # zk:// URI ハンドラ
+│   │
 │   ├── prompts/
-│   │   ├── mod.rs
-│   │   └── workflows.rs  # Prompt definitions
-│   ├── zk_runner.rs      # zk CLI ラッパー
-│   ├── config.rs         # 設定ファイルパース
-│   └── frontmatter.rs    # YAML frontmatter パーサー
+│   │   ├── mod.rs           # Prompt 登録
+│   │   ├── daily_review.rs
+│   │   ├── knowledge_lookup.rs
+│   │   ├── note_from_conversation.rs
+│   │   ├── weekly_retrospective.rs
+│   │   └── project_context.rs
+│   │
+│   ├── zk_runner.rs         # zk CLI ラッパー
+│   ├── config.rs            # 設定ファイルパース
+│   └── frontmatter.rs       # YAML frontmatter パーサー
+│
 ├── config/
-│   └── default.toml      # デフォルト設定
+│   └── default.toml         # デフォルト設定
 └── README.md
 ```
 
-## Claude Code 連携: CLAUDE.md テンプレート
+---
 
-zk-mcp がインストールされている環境で `zk-mcp init-claude` を実行すると、
-プロジェクトの CLAUDE.md に以下のようなセクションを追記する：
+## 実装フェーズ
 
-```markdown
-## ナレッジベース (zk)
+### Phase 1: MVP — 検索 + 読み取り + タグ基盤 (2-3日)
 
-このプロジェクトでは zk-mcp を通じてナレッジベースにアクセスできます。
+**ゴール**: Claude Desktop から「ノート探して」「タグ一覧見せて」ができる
 
-### 使い方
-- 過去の設計判断や技術メモを探すとき: `search_notes` で検索
-- 新しい知見を記録するとき: `create_note` で作成
-- 今日の作業ログを確認: `get_recent_notes`
+- [ ] プロジェクトスキャフォルド (rmcp + tokio)
+- [ ] `ZkRunner` 構造体: zk CLI 実行ラッパー + 出力パーサー
+- [ ] `config.rs`: TOML 設定ファイル読み込み
+- [ ] `frontmatter.rs`: YAML frontmatter パーサー
+- [ ] **Tools**:
+  - [ ] `search_notes` (FTS検索)
+  - [ ] `read_note` (本文取得、バックリンクなし)
+  - [ ] `list_tags` (タグ一覧)
+- [ ] **Tags**:
+  - [ ] `normalizer.rs` (正規化ルール5種)
+  - [ ] `validator.rs` (ファジーマッチ、Jaro-Winkler)
+- [ ] stdio トランスポート + Claude Desktop 接続テスト
 
-### ノート構造
-- パス: `journal/YYYY/MM/DD/HHMM.md`
-- フォーマット: YAML frontmatter + Markdown
-- タグ: YAML frontmatter の `tags` フィールド
-```
+### Phase 2: 書き込み + バックリンク (2-3日)
 
-## claude.ai 用スキル (将来)
+**ゴール**: ノート作成がタグ正規化付きでできる、リンク構造が見える
 
-MCP が使えない claude.ai 環境向けには、スキルとして以下を提供する構想：
+- [ ] **Tags**:
+  - [ ] `alias.rs` (エイリアスマップ、config.toml連携)
+  - [ ] `TagPipeline` 統合 (normalizer → alias → validator)
+- [ ] **Tools**:
+  - [ ] `create_note` (タグパイプライン統合)
+  - [ ] `append_note`
+  - [ ] `list_notes` (条件付き一覧)
+  - [ ] `get_recent_notes`
+  - [ ] `read_note` にバックリンク追加
+  - [ ] `get_backlinks` (独立ツール)
 
-```
-zk-knowledge/
-├── SKILL.md              # zk ノートの構造・活用方法ガイド
-└── references/
-    └── zk-cheatsheet.md  # zk CLI コマンドリファレンス
-```
+### Phase 3: 分析 + ヘルスチェック (2-3日)
 
-スキルのトリガー条件:
-- ユーザーが「ナレッジ」「メモ」「zk」「ノート」に言及
-- ユーザーがアップロードした .md ファイルに YAML frontmatter が含まれる
+**ゴール**: ナレッジの構造分析とメンテナンスができる
 
-→ ただし claude.ai からはローカル zk にアクセスできないため、
-  ノートをアップロードしてもらう or R2 経由で取得するワークフローが必要。
+- [ ] **Tools**:
+  - [ ] `notebook_health` (stubs, orphans, tagless, broken_links)
+  - [ ] `tag_stats` (統計、トレンド、共起分析)
+  - [ ] `find_related_context` (キーワードベース関連ノート検索)
+- [ ] **Resources**:
+  - [ ] `zk://tags`, `zk://tags/{name}`
+  - [ ] `zk://recent`, `zk://recent/today`
+  - [ ] `zk://note/{path}`
+  - [ ] `zk://health`, `zk://stats`
+
+### Phase 4: Prompts + Claude Code 連携 (1-2日)
+
+**ゴール**: 定型ワークフローが一言で起動、開発中に自動コンテキスト注入
+
+- [ ] **Prompts**:
+  - [ ] `daily_review`
+  - [ ] `knowledge_lookup`
+  - [ ] `note_from_conversation`
+  - [ ] `weekly_retrospective`
+  - [ ] `project_context`
+- [ ] **Claude Code 連携**:
+  - [ ] `zk-mcp init-claude` コマンド (CLAUDE.md + .mcp.json 生成)
+  - [ ] プロジェクトメタデータ自動キーワード抽出
+
+### Phase 5: 磨き込み (継続)
+
+- [ ] ヘルスチェック結果のキャッシュ
+- [ ] tag_stats の共起分析最適化
+- [ ] エラーメッセージの改善
+- [ ] ログ出力 (tracing crate)
+- [ ] README + ドキュメント整備
+- [ ] Homebrew / cargo install 対応
