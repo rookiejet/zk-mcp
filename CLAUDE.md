@@ -11,12 +11,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 cargo build              # Debug build
 cargo build --release    # Release build
-cargo run                # Run (stdio transport)
+cargo run                # Run (stdio transport, blocks on stdin)
 cargo test               # Run all tests
 cargo test <test_name>   # Run a single test
 cargo clippy             # Lint
 cargo fmt                # Format
 ```
+
+CLI args: `--notebook <path>` overrides notebook directory.
+Env: `ZK_NOTEBOOK_DIR` sets notebook directory.
 
 ## Architecture
 
@@ -31,21 +34,21 @@ Claude Desktop/Code  ←— stdio (JSON-RPC) —→  zk-mcp (Rust)
                                      SQLite (zk DB)
 ```
 
-- **zk CLI ラッパー (`zk_runner.rs`)**: 検索・フィルタ・タグ一覧など複雑クエリは `zk list` を非同期実行
+- **zk CLI ラッパー (`zk_runner.rs`)**: 検索・タグ一覧は `zk list --format jsonl` で非同期実行。`--notebook-dir` を全コマンドに付与
 - **直接ファイルアクセス**: ノート本文の読み書きは `tokio::fs` で実行（CLI オーバーヘッド回避）
-- **新規作成**: `zk new` でテンプレート機能を活用
+- **zk 出力パース**: `zk list --format jsonl` で1行1JSON。`absPath` からノートブック相対パスを計算。`title` は空のことが多いので `lead` フィールドの frontmatter から抽出
 
-### MCP Tools (7つ)
+### MCP Tools
+
+Currently implemented (Phase 1):
 
 | Tool | 目的 | 実装方式 |
 |------|------|---------|
 | `search_notes` | 全文検索 (FTS) | `zk list --match` |
-| `read_note` | ノート本文読み取り | `tokio::fs` 直接 |
-| `list_notes` | 条件付きノート一覧 | `zk list` |
-| `list_tags` | タグ一覧 + 使用回数 | `zk tag list` |
-| `create_note` | 新規ノート作成 | `zk new` + `tokio::fs` |
-| `append_note` | 既存ノート追記 | `tokio::fs` append |
-| `get_recent_notes` | 最近のノート取得 | `zk list --created-after` |
+| `read_note` | ノート本文読み取り | `tokio::fs` + frontmatter パース |
+| `list_tags` | タグ一覧 + 使用回数 | `zk tag list --format json` |
+
+Planned (Phase 2+): `create_note`, `append_note`, `list_notes`, `get_recent_notes`, `get_backlinks`, `notebook_health`, `tag_stats`, `find_related_context`
 
 ### Tag Pipeline (`src/tags/`)
 
@@ -54,28 +57,39 @@ Claude Desktop/Code  ←— stdio (JSON-RPC) —→  zk-mcp (Rust)
 2. **Alias Map** — 表記揺れ解決 (`typescript` → `ts`)、設定ファイルでカスタマイズ可能
 3. **Validator** — 既存タグとの照合、Jaro-Winkler ファジーマッチで類似候補提示
 
-### Planned Module Structure
+### Module Structure
 
 ```
 src/
 ├── main.rs           # エントリポイント、サーバー起動
-├── server.rs         # MCP ServerHandler 実装
-├── tools/            # 各 MCP Tool の実装
-├── tags/             # タグ正規化・バリデーション
-├── resources/        # MCP Resources (zk://tags, zk://recent, etc.)
-├── prompts/          # MCP Prompts (daily_review, knowledge_lookup)
-├── zk_runner.rs      # zk CLI ラッパー
+├── server.rs         # MCP ServerHandler + #[tool_router] で全ツール定義
+├── zk_runner.rs      # zk CLI ラッパー (search_notes, list_tags, list_notes)
 ├── config.rs         # 設定ファイル (~/.config/zk-mcp/config.toml)
-└── frontmatter.rs    # YAML frontmatter パーサー
+├── frontmatter.rs    # YAML frontmatter パーサー
+├── error.rs          # ZkMcpError エラー型
+└── tags/             # タグ正規化・バリデーション
+    ├── mod.rs        # TagPipeline (統合)
+    ├── normalizer.rs # 正規化ルール 5種
+    ├── alias.rs      # エイリアスマップ
+    └── validator.rs  # Jaro-Winkler ファジーマッチ
 ```
+
+## rmcp SDK Usage Notes
+
+- `rmcp` v1.3: `#[tool_router]` on impl block, `#[tool]` on methods, `#[tool_handler]` on `ServerHandler` impl
+- Tool methods return `Result<String, String>` or `String` (implements `IntoCallToolResult`)
+- `CallToolResult` does NOT implement `IntoCallToolResult` directly; use `Result<String, String>` instead
+- Parameters via `Parameters<T>` wrapper, NOT `#[tool(aggr)]`
+- Transport: `rmcp::transport::io::stdio()` returns `(Stdin, Stdout)`
+- All logging to stderr via `tracing` (stdout is MCP channel)
 
 ## Tech Stack
 
-- **MCP SDK**: `rmcp` (公式 Rust SDK、`#[tool]` マクロ対応)
+- **MCP SDK**: `rmcp` v1.3 (公式 Rust SDK)
 - **Async runtime**: `tokio`
 - **CLI 実行**: `tokio::process::Command`
 - **Fuzzy match**: `strsim` (Jaro-Winkler)
-- **Serialization**: `serde` / `serde_json`
+- **Serialization**: `serde` / `serde_json` / `serde_yaml`
 - **Error handling**: `anyhow` / `thiserror`
 
 ## Configuration
@@ -86,5 +100,5 @@ src/
 
 ## Design Documents
 
-- `docs/SPEC.md` — 全体設計書 (MCP Tools/Resources/Prompts 定義、実装フェーズ)
+- `docs/SPEC.md` — 全体設計書 v2 (MCP Tools/Resources/Prompts 定義、実装フェーズ)
 - `docs/TAG.md` — タグバリデーション・正規化モジュール設計
