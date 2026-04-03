@@ -40,15 +40,23 @@ Claude Desktop/Code  ←— stdio (JSON-RPC) —→  zk-mcp (Rust)
 
 ### MCP Tools
 
-Currently implemented (Phase 1):
+Implemented (Phase 1-3):
 
 | Tool | 目的 | 実装方式 |
 |------|------|---------|
 | `search_notes` | 全文検索 (FTS) | `zk list --match` |
-| `read_note` | ノート本文読み取り | `tokio::fs` + frontmatter パース |
+| `read_note` | ノート本文読み取り + バックリンク | `tokio::fs` + frontmatter パース + `zk list --link-to` |
 | `list_tags` | タグ一覧 + 使用回数 | `zk tag list --format json` |
+| `list_notes` | フィルタ付きノート一覧 | `zk list --format jsonl` |
+| `get_recent_notes` | 最近のノート取得 | `zk list --created-after --sort created-` |
+| `get_backlinks` | リンクグラフ (incoming/outgoing) | `zk list --link-to` / `--linked-by` |
+| `create_note` | ノート新規作成 + TagPipeline | `zk new --print-path` + `tokio::fs` |
+| `append_note` | ノート追記 | `tokio::fs::OpenOptions (append)` |
+| `notebook_health` | ヘルスチェック (stubs/orphans/tagless) | `zk list` + Rust フィルタ |
+| `tag_stats` | タグ統計 + 共起分析 | `zk tag list` + 全ノート分析 |
+| `find_related_context` | キーワード関連検索 | `zk list --match` + スコアリング |
 
-Planned (Phase 2+): `create_note`, `append_note`, `list_notes`, `get_recent_notes`, `get_backlinks`, `notebook_health`, `tag_stats`, `find_related_context`
+Planned (Phase 4): Prompts (`daily_review`, `knowledge_lookup`, `note_from_conversation`, `weekly_retrospective`, `project_context`), Claude Code integration
 
 ### Tag Pipeline (`src/tags/`)
 
