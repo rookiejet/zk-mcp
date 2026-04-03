@@ -17,12 +17,14 @@ pub struct Config {
 #[serde(default)]
 pub struct HealthConfig {
     pub stub_threshold_words: u32,
+    pub max_notes_scan: usize,
 }
 
 impl Default for HealthConfig {
     fn default() -> Self {
         Self {
             stub_threshold_words: 50,
+            max_notes_scan: 5000,
         }
     }
 }

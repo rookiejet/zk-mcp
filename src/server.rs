@@ -6,6 +6,8 @@ use rmcp::{tool, tool_handler, tool_router, ServerHandler};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use tokio::io::AsyncWriteExt;
+
 use crate::config::Config;
 use crate::frontmatter;
 use crate::tags::TagPipeline;
@@ -144,7 +146,12 @@ impl ZkMcpServer {
                 format!("Failed to resolve path: {}", e)
             }
         })?;
-        if !canonical.starts_with(self.zk_runner.notebook_dir()) {
+        let notebook_canonical = self
+            .zk_runner
+            .notebook_dir()
+            .canonicalize()
+            .map_err(|e| format!("Failed to resolve notebook dir: {}", e))?;
+        if !canonical.starts_with(&notebook_canonical) {
             return Err(format!("Path traversal not allowed: {}", relative_path));
         }
         Ok(canonical)
@@ -188,7 +195,8 @@ impl ZkMcpServer {
         params: Parameters<ReadNoteParams>,
     ) -> Result<String, String> {
         let params = params.0;
-        let canonical = self.validate_note_path(&params.path)?;
+        let path = params.path;
+        let canonical = self.validate_note_path(&path)?;
 
         let raw = tokio::fs::read_to_string(&canonical)
             .await
@@ -197,8 +205,7 @@ impl ZkMcpServer {
         let parsed = frontmatter::parse_note(&raw);
 
         let mut response = serde_json::Map::new();
-        let note_path = params.path.clone();
-        response.insert("path".to_string(), serde_json::Value::String(params.path));
+        response.insert("path".to_string(), serde_json::Value::String(path.clone()));
 
         if let Some(fm) = &parsed.frontmatter {
             let mut fm_obj = serde_json::Map::new();
@@ -250,15 +257,17 @@ impl ZkMcpServer {
             .include_backlinks
             .unwrap_or(self.config.general.auto_backlinks);
         if include_backlinks {
-            let incoming = self
-                .zk_runner
-                .get_links_to(&note_path, Some(10))
-                .await
-                .unwrap_or_default();
-            response.insert(
-                "backlinks".to_string(),
-                serde_json::to_value(&incoming).unwrap_or_default(),
-            );
+            match self.zk_runner.get_links_to(&path, Some(10)).await {
+                Ok(incoming) => {
+                    response.insert(
+                        "backlinks".to_string(),
+                        serde_json::to_value(&incoming).unwrap_or_default(),
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to fetch backlinks for {}: {}", path, e);
+                }
+            }
         }
 
         serde_json::to_string_pretty(&response).map_err(|e| e.to_string())
@@ -345,23 +354,43 @@ impl ZkMcpServer {
                 fm.tags = Some(tags);
             }
 
-            // Rebuild the file
-            let mut output = String::from("---\n");
+            // Rebuild frontmatter using serde_yaml to preserve extra fields and handle escaping
+            let mut fm_map = serde_yaml::Mapping::new();
             if let Some(title) = &fm.title {
-                output.push_str(&format!("title: \"{}\"\n", title));
+                fm_map.insert(
+                    serde_yaml::Value::String("title".to_string()),
+                    serde_yaml::Value::String(title.clone()),
+                );
             }
             if let Some(created) = &fm.created {
-                output.push_str(&format!("created: {}\n", created));
+                fm_map.insert(
+                    serde_yaml::Value::String("created".to_string()),
+                    serde_yaml::Value::String(created.clone()),
+                );
             }
             if let Some(tags) = &fm.tags
                 && !tags.is_empty()
             {
-                output.push_str("tags:\n");
-                for tag in tags {
-                    output.push_str(&format!("  - {}\n", tag));
-                }
+                let tag_seq: Vec<serde_yaml::Value> = tags
+                    .iter()
+                    .map(|t| serde_yaml::Value::String(t.clone()))
+                    .collect();
+                fm_map.insert(
+                    serde_yaml::Value::String("tags".to_string()),
+                    serde_yaml::Value::Sequence(tag_seq),
+                );
             }
-            output.push_str("---\n");
+            // Preserve extra fields from the original frontmatter
+            for (key, value) in &fm.extra {
+                fm_map.insert(
+                    serde_yaml::Value::String(key.clone()),
+                    value.clone(),
+                );
+            }
+
+            let yaml_str = serde_yaml::to_string(&fm_map)
+                .map_err(|e| format!("Failed to serialize frontmatter: {}", e))?;
+            let mut output = format!("---\n{}---\n", yaml_str);
             if let Some(content) = &params.content {
                 output.push('\n');
                 output.push_str(content);
@@ -399,7 +428,6 @@ impl ZkMcpServer {
         let params = params.0;
         let canonical = self.validate_note_path(&params.path)?;
 
-        use tokio::io::AsyncWriteExt;
         let mut file = tokio::fs::OpenOptions::new()
             .append(true)
             .open(&canonical)
@@ -538,7 +566,7 @@ impl ZkMcpServer {
         let all_notes = self
             .zk_runner
             .list_notes(&ListOptions {
-                limit: Some(1000),
+                limit: Some(self.config.health.max_notes_scan),
                 ..Default::default()
             })
             .await
@@ -614,12 +642,13 @@ impl ZkMcpServer {
             .await
             .map_err(|e| e.to_string())?;
 
-        // Score by keyword match count
+        // Score by keyword match count (title, snippet, and tags)
         let keywords_lower: Vec<String> = params.keywords.iter().map(|k| k.to_lowercase()).collect();
         let mut scored: Vec<(serde_json::Value, usize)> = notes
             .into_iter()
             .map(|note| {
-                let text = format!("{} {}", note.title, note.snippet).to_lowercase();
+                let tags_str = note.tags.join(" ");
+                let text = format!("{} {} {}", note.title, note.snippet, tags_str).to_lowercase();
                 let matching: Vec<&String> = keywords_lower
                     .iter()
                     .filter(|k| text.contains(k.as_str()))
@@ -675,7 +704,7 @@ impl ZkMcpServer {
         let all_notes = if run_stubs || run_tagless {
             let opts = ListOptions {
                 sort: Some("word-count".to_string()),
-                limit: Some(1000),
+                limit: Some(self.config.health.max_notes_scan),
                 ..Default::default()
             };
             self.zk_runner
