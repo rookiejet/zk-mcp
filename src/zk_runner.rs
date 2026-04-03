@@ -39,6 +39,7 @@ pub struct ZkNote {
     pub created: String,
     pub modified: String,
     pub word_count: u32,
+    pub tags: Vec<String>,
     pub snippet: String,
 }
 
@@ -196,6 +197,81 @@ impl ZkRunner {
         Ok(tags)
     }
 
+    /// Create a new note using `zk new`.
+    /// Returns the path of the created note (relative to notebook root).
+    pub async fn create_note(
+        &self,
+        title: &str,
+        group: Option<&str>,
+    ) -> Result<String, ZkMcpError> {
+        let mut args = vec![
+            "new".to_string(),
+            "--title".to_string(),
+            title.to_string(),
+            "--print-path".to_string(),
+            "--no-input".to_string(),
+        ];
+        if let Some(group) = group {
+            args.push("--group".to_string());
+            args.push(group.to_string());
+        }
+
+        let output = self.run_zk(&args).await?;
+        let abs_path = output.trim().to_string();
+        if abs_path.is_empty() {
+            return Err(ZkMcpError::ZkCommand(
+                "zk new returned empty path".to_string(),
+            ));
+        }
+        Ok(self.relative_path(&abs_path))
+    }
+
+    /// Get notes that link TO the given path (incoming backlinks).
+    pub async fn get_links_to(
+        &self,
+        path: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<ZkNote>, ZkMcpError> {
+        let mut args = vec![
+            "list".to_string(),
+            "--format".to_string(),
+            "jsonl".to_string(),
+            "--quiet".to_string(),
+            "--no-pager".to_string(),
+            "--link-to".to_string(),
+            path.to_string(),
+        ];
+        if let Some(limit) = limit {
+            args.push("--limit".to_string());
+            args.push(limit.to_string());
+        }
+        let raw_notes = self.run_list(&args).await?;
+        Ok(raw_notes.into_iter().map(|n| self.to_note(n)).collect())
+    }
+
+    /// Get notes that the given path links TO (outgoing links).
+    pub async fn get_linked_by(
+        &self,
+        path: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<ZkNote>, ZkMcpError> {
+        let mut args = vec![
+            "list".to_string(),
+            "--format".to_string(),
+            "jsonl".to_string(),
+            "--quiet".to_string(),
+            "--no-pager".to_string(),
+            "--linked-by".to_string(),
+            path.to_string(),
+        ];
+        if let Some(limit) = limit {
+            args.push("--limit".to_string());
+            args.push(limit.to_string());
+        }
+        let raw_notes = self.run_list(&args).await?;
+        Ok(raw_notes.into_iter().map(|n| self.to_note(n)).collect())
+    }
+
     /// Run a `zk list` command and parse jsonl output.
     async fn run_list(&self, args: &[String]) -> Result<Vec<ZkNoteRaw>, ZkMcpError> {
         let output = self.run_zk(args).await?;
@@ -257,6 +333,7 @@ impl ZkRunner {
             created: raw.created,
             modified: raw.modified,
             word_count: raw.word_count,
+            tags: raw.tags,
             snippet,
         }
     }

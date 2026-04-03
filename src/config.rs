@@ -5,11 +5,26 @@ use serde::Deserialize;
 
 use crate::error::ZkMcpError;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub general: GeneralConfig,
     pub tags: TagsConfig,
+    pub health: HealthConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct HealthConfig {
+    pub stub_threshold_words: u32,
+}
+
+impl Default for HealthConfig {
+    fn default() -> Self {
+        Self {
+            stub_threshold_words: 50,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -34,15 +49,6 @@ pub struct TagsConfig {
     pub max_hierarchy_depth: usize,
     pub warn_on_new_tag: bool,
     pub aliases: HashMap<String, String>,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            general: GeneralConfig::default(),
-            tags: TagsConfig::default(),
-        }
-    }
 }
 
 impl Default for GeneralConfig {

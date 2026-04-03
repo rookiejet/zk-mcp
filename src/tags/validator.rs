@@ -14,7 +14,7 @@ pub enum TagValidation {
     NewTag(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct TagCandidate {
     pub tag: String,
     pub score: f64,

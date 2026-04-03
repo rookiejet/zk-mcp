@@ -15,7 +15,7 @@ pub struct TagPipeline {
     validator: TagValidator,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct TagResult {
     /// Tags that matched existing tags exactly.
     pub accepted: Vec<String>,
@@ -27,14 +27,14 @@ pub struct TagResult {
     pub transformations: Vec<TagTransformation>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct TagReviewItem {
     pub original: String,
     pub normalized: String,
     pub candidates: Vec<TagCandidate>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct TagTransformation {
     pub original: String,
     pub result: String,
