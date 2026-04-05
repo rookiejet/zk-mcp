@@ -166,4 +166,4 @@ cargo fmt                # Format
 
 ## License
 
-This project is currently unlicensed. See [Cargo.toml](Cargo.toml) for details.
+This project is licensed under the [GNU General Public License v3.0](LICENSE), the same license as [zk](https://github.com/zk-org/zk).
