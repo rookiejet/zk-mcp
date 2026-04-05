@@ -8,9 +8,6 @@ pub enum ZkMcpError {
     #[error("zk binary not found at {path}")]
     ZkNotFound { path: PathBuf },
 
-    #[error("note not found: {path}")]
-    NoteNotFound { path: String },
-
     #[error("failed to parse zk output: {0}")]
     ParseError(String),
 

@@ -14,8 +14,11 @@ pub struct ZkRunner {
 }
 
 /// Raw note as returned by `zk list --format jsonl`.
+/// Some fields (filename, path, checksum) are kept for serde deserialization
+/// compatibility with zk CLI output even though they are not read directly.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
 pub struct ZkNoteRaw {
     pub filename: String,
     pub filename_stem: String,
@@ -443,5 +446,73 @@ mod tests {
             "---\ntitle: Test\ntags:\n  - dev---\n\n# Heading\n\nFirst paragraph.\nSecond line.";
         let snippet = extract_snippet(body);
         assert!(snippet.contains("First paragraph."));
+    }
+
+    #[test]
+    fn test_to_note_with_title() {
+        let config = crate::config::Config::default();
+        let runner = ZkRunner::new(&config);
+        let raw = ZkNoteRaw {
+            filename: "test.md".into(),
+            filename_stem: "test".into(),
+            path: "notes/test.md".into(),
+            abs_path: format!("{}/notes/test.md", config.general.notebook_dir.display()),
+            title: "Explicit Title".into(),
+            lead: String::new(),
+            body: "# Heading\n\nBody text.".into(),
+            word_count: 5,
+            tags: vec!["dev".into(), "rust".into()],
+            created: "2026-01-01T00:00:00Z".into(),
+            modified: "2026-01-01T00:00:00Z".into(),
+            checksum: "abc123".into(),
+        };
+        let note = runner.to_note(raw);
+        assert_eq!(note.title, "Explicit Title");
+        assert_eq!(note.tags, vec!["dev", "rust"]);
+        assert_eq!(note.word_count, 5);
+    }
+
+    #[test]
+    fn test_to_note_fallback_title_from_lead() {
+        let config = crate::config::Config::default();
+        let runner = ZkRunner::new(&config);
+        let raw = ZkNoteRaw {
+            filename: "test.md".into(),
+            filename_stem: "test".into(),
+            path: "notes/test.md".into(),
+            abs_path: format!("{}/notes/test.md", config.general.notebook_dir.display()),
+            title: String::new(),
+            lead: "---\ntitle: \"From Lead\"\n---".into(),
+            body: String::new(),
+            word_count: 0,
+            tags: vec![],
+            created: "2026-01-01T00:00:00Z".into(),
+            modified: "2026-01-01T00:00:00Z".into(),
+            checksum: "abc123".into(),
+        };
+        let note = runner.to_note(raw);
+        assert_eq!(note.title, "From Lead");
+    }
+
+    #[test]
+    fn test_to_note_fallback_title_from_filename() {
+        let config = crate::config::Config::default();
+        let runner = ZkRunner::new(&config);
+        let raw = ZkNoteRaw {
+            filename: "my-note.md".into(),
+            filename_stem: "my-note".into(),
+            path: "notes/my-note.md".into(),
+            abs_path: format!("{}/notes/my-note.md", config.general.notebook_dir.display()),
+            title: String::new(),
+            lead: "No frontmatter here".into(),
+            body: String::new(),
+            word_count: 0,
+            tags: vec![],
+            created: "2026-01-01T00:00:00Z".into(),
+            modified: "2026-01-01T00:00:00Z".into(),
+            checksum: "abc123".into(),
+        };
+        let note = runner.to_note(raw);
+        assert_eq!(note.title, "my-note");
     }
 }
