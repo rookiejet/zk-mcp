@@ -286,6 +286,7 @@ impl ZkRunner {
             .args(args)
             .arg("--notebook-dir")
             .arg(&self.notebook_dir)
+            .current_dir(&self.notebook_dir)
             .output()
             .await
             .map_err(|e| {
