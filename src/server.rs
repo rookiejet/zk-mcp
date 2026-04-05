@@ -4,8 +4,10 @@ use rmcp::handler::server::router::prompt::PromptRouter;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    GetPromptRequestParams, GetPromptResult, ListPromptsResult, PaginatedRequestParams,
-    PromptMessage, PromptMessageRole, ServerCapabilities, ServerInfo,
+    AnnotateAble, GetPromptRequestParams, GetPromptResult, ListPromptsResult,
+    ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams, PromptMessage,
+    PromptMessageRole, RawResource, RawResourceTemplate, ReadResourceRequestParams,
+    ReadResourceResult, ResourceContents, ServerCapabilities, ServerInfo,
 };
 use rmcp::service::RequestContext;
 use rmcp::{
@@ -178,6 +180,159 @@ impl ZkMcpServer {
             return Err(format!("Path traversal not allowed: {}", relative_path));
         }
         Ok(canonical)
+    }
+
+    async fn read_resource_tags(&self) -> Result<String, rmcp::ErrorData> {
+        let tags = self
+            .zk_runner
+            .list_tags(Some("count"))
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+        let simplified: Vec<serde_json::Value> = tags
+            .iter()
+            .map(|t| serde_json::json!({"name": t.name, "note_count": t.note_count}))
+            .collect();
+        serde_json::to_string_pretty(&simplified)
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))
+    }
+
+    async fn read_resource_recent(&self, created_after: &str) -> Result<String, rmcp::ErrorData> {
+        let opts = ListOptions {
+            created_after: Some(created_after.to_string()),
+            sort: Some("created-".to_string()),
+            limit: Some(self.config.general.default_limit),
+            ..Default::default()
+        };
+        let notes = self
+            .zk_runner
+            .list_notes(&opts)
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+        serde_json::to_string_pretty(&notes)
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))
+    }
+
+    async fn read_resource_health(&self) -> Result<String, rmcp::ErrorData> {
+        let opts = ListOptions {
+            limit: Some(self.config.health.max_notes_scan),
+            ..Default::default()
+        };
+        let all_notes = self
+            .zk_runner
+            .list_notes(&opts)
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+
+        let stubs: Vec<&_> = all_notes
+            .iter()
+            .filter(|n| n.word_count < self.config.health.stub_threshold_words)
+            .take(20)
+            .collect();
+        let orphans = self
+            .zk_runner
+            .list_notes(&ListOptions {
+                orphan: true,
+                limit: Some(20),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+        let tagless: Vec<&_> = all_notes
+            .iter()
+            .filter(|n| n.tags.is_empty())
+            .take(20)
+            .collect();
+
+        let response = serde_json::json!({
+            "stubs": stubs,
+            "orphans": orphans,
+            "tagless": tagless,
+        });
+        serde_json::to_string_pretty(&response)
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))
+    }
+
+    async fn read_resource_stats(&self) -> Result<String, rmcp::ErrorData> {
+        let tags = self
+            .zk_runner
+            .list_tags(Some("count"))
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+        let top_tags: Vec<serde_json::Value> = tags
+            .iter()
+            .take(20)
+            .map(|t| serde_json::json!({"tag": t.name, "count": t.note_count}))
+            .collect();
+        let response = serde_json::json!({
+            "total_tags": tags.len(),
+            "top_tags": top_tags,
+        });
+        serde_json::to_string_pretty(&response)
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))
+    }
+
+    async fn read_resource_tag_notes(&self, tag_name: &str) -> Result<String, rmcp::ErrorData> {
+        let opts = ListOptions {
+            tag: Some(tag_name.to_string()),
+            sort: Some("created-".to_string()),
+            limit: Some(self.config.general.default_limit),
+            ..Default::default()
+        };
+        let notes = self
+            .zk_runner
+            .list_notes(&opts)
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+        serde_json::to_string_pretty(&notes)
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))
+    }
+
+    async fn read_resource_note(&self, path: &str) -> Result<String, rmcp::ErrorData> {
+        let canonical = self
+            .validate_note_path(path)
+            .map_err(|e| rmcp::ErrorData::resource_not_found(e, None))?;
+        let raw = tokio::fs::read_to_string(&canonical).await.map_err(|e| {
+            rmcp::ErrorData::resource_not_found(format!("Failed to read note: {}", e), None)
+        })?;
+        let parsed = frontmatter::parse_note(&raw);
+
+        let mut response = serde_json::Map::new();
+        response.insert(
+            "path".to_string(),
+            serde_json::Value::String(path.to_string()),
+        );
+        if let Some(fm) = &parsed.frontmatter {
+            let mut fm_obj = serde_json::Map::new();
+            if let Some(title) = &fm.title {
+                fm_obj.insert(
+                    "title".to_string(),
+                    serde_json::Value::String(title.clone()),
+                );
+            }
+            if let Some(created) = &fm.created {
+                fm_obj.insert(
+                    "created".to_string(),
+                    serde_json::Value::String(created.clone()),
+                );
+            }
+            if let Some(tags) = &fm.tags {
+                fm_obj.insert(
+                    "tags".to_string(),
+                    serde_json::Value::Array(
+                        tags.iter()
+                            .map(|t| serde_json::Value::String(t.clone()))
+                            .collect(),
+                    ),
+                );
+            }
+            response.insert("frontmatter".to_string(), serde_json::Value::Object(fm_obj));
+        }
+        response.insert(
+            "content".to_string(),
+            serde_json::Value::String(parsed.content),
+        );
+        serde_json::to_string_pretty(&serde_json::Value::Object(response))
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))
     }
 }
 
@@ -901,7 +1056,158 @@ impl ServerHandler for ZkMcpServer {
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_prompts()
+                .enable_resources()
                 .build(),
         )
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, rmcp::ErrorData> {
+        let resources = vec![
+            RawResource {
+                uri: "zk://tags".into(),
+                name: "tags".into(),
+                title: Some("Tag list".into()),
+                description: Some("All tags with usage counts".into()),
+                mime_type: Some("application/json".into()),
+                size: None,
+                icons: None,
+                meta: None,
+            }
+            .no_annotation(),
+            RawResource {
+                uri: "zk://recent".into(),
+                name: "recent".into(),
+                title: Some("Recent notes".into()),
+                description: Some("Notes from the past week".into()),
+                mime_type: Some("application/json".into()),
+                size: None,
+                icons: None,
+                meta: None,
+            }
+            .no_annotation(),
+            RawResource {
+                uri: "zk://recent/today".into(),
+                name: "recent-today".into(),
+                title: Some("Today's notes".into()),
+                description: Some("Journal entries created today".into()),
+                mime_type: Some("application/json".into()),
+                size: None,
+                icons: None,
+                meta: None,
+            }
+            .no_annotation(),
+            RawResource {
+                uri: "zk://health".into(),
+                name: "health".into(),
+                title: Some("Notebook health".into()),
+                description: Some("Health check: stubs, orphans, tagless notes".into()),
+                mime_type: Some("application/json".into()),
+                size: None,
+                icons: None,
+                meta: None,
+            }
+            .no_annotation(),
+            RawResource {
+                uri: "zk://stats".into(),
+                name: "stats".into(),
+                title: Some("Tag statistics".into()),
+                description: Some("Tag counts, top tags, and co-occurrence analysis".into()),
+                mime_type: Some("application/json".into()),
+                size: None,
+                icons: None,
+                meta: None,
+            }
+            .no_annotation(),
+        ];
+        Ok(ListResourcesResult {
+            resources,
+            meta: None,
+            next_cursor: None,
+        })
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, rmcp::ErrorData> {
+        let templates = vec![
+            RawResourceTemplate {
+                uri_template: "zk://tags/{tag_name}".into(),
+                name: "tag-notes".into(),
+                title: Some("Notes by tag".into()),
+                description: Some("List notes with a specific tag".into()),
+                mime_type: Some("application/json".into()),
+                icons: None,
+            }
+            .no_annotation(),
+            RawResourceTemplate {
+                uri_template: "zk://note/{path}".into(),
+                name: "note".into(),
+                title: Some("Note content".into()),
+                description: Some("Read a specific note with frontmatter and content".into()),
+                mime_type: Some("application/json".into()),
+                icons: None,
+            }
+            .no_annotation(),
+        ];
+        Ok(ListResourceTemplatesResult {
+            resource_templates: templates,
+            meta: None,
+            next_cursor: None,
+        })
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResult, rmcp::ErrorData> {
+        let uri = &request.uri;
+        let text = match uri.as_str() {
+            "zk://tags" => self.read_resource_tags().await?,
+            "zk://recent" => self.read_resource_recent("7 days ago").await?,
+            "zk://recent/today" => self.read_resource_recent("today").await?,
+            "zk://health" => self.read_resource_health().await?,
+            "zk://stats" => self.read_resource_stats().await?,
+            _ if uri.starts_with("zk://tags/") => {
+                let tag_name = &uri["zk://tags/".len()..];
+                if tag_name.is_empty() {
+                    return Err(rmcp::ErrorData::resource_not_found(
+                        "Tag name cannot be empty",
+                        None,
+                    ));
+                }
+                self.read_resource_tag_notes(tag_name).await?
+            }
+            _ if uri.starts_with("zk://note/") => {
+                let path = &uri["zk://note/".len()..];
+                if path.is_empty() {
+                    return Err(rmcp::ErrorData::resource_not_found(
+                        "Note path cannot be empty",
+                        None,
+                    ));
+                }
+                self.read_resource_note(path).await?
+            }
+            _ => {
+                return Err(rmcp::ErrorData::resource_not_found(
+                    format!("Unknown resource: {}", uri),
+                    None,
+                ));
+            }
+        };
+        Ok(ReadResourceResult::new(vec![
+            ResourceContents::TextResourceContents {
+                uri: uri.clone(),
+                mime_type: Some("application/json".into()),
+                text,
+                meta: None,
+            },
+        ]))
     }
 }
