@@ -56,7 +56,23 @@ Implemented (Phase 1-3):
 | `tag_stats` | タグ統計 + 共起分析 | `zk tag list` + 全ノート分析 |
 | `find_related_context` | キーワード関連検索 | `zk list --match` + スコアリング |
 
-Planned (Phase 4): Prompts (`daily_review`, `knowledge_lookup`, `note_from_conversation`, `weekly_retrospective`, `project_context`), Claude Code integration
+### MCP Prompts
+
+Implemented (Phase 4):
+
+| Prompt | 目的 | 引数 |
+|--------|------|------|
+| `daily_review` | 今日のノート要約・タスク抽出 | なし |
+| `knowledge_lookup` | トピック横断検索 | `topic: String` |
+| `note_from_conversation` | 会話内容をノートに構造化 | なし |
+| `weekly_retrospective` | 週間振り返り・ナレッジ成長分析 | なし |
+| `project_context` | プロジェクト関連ナレッジロード | `project_keywords: Vec<String>` |
+
+### CLI サブコマンド
+
+| コマンド | 目的 |
+|---------|------|
+| `zk-mcp init-claude` | CLAUDE.md + .mcp.json テンプレート生成 |
 
 ### Tag Pipeline (`src/tags/`)
 
