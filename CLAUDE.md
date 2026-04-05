@@ -68,6 +68,18 @@ Implemented (Phase 4):
 | `weekly_retrospective` | 週間振り返り・ナレッジ成長分析 | なし |
 | `project_context` | プロジェクト関連ナレッジロード | `project_keywords: Vec<String>` |
 
+### MCP Resources
+
+| URI | 種別 | 内容 |
+|-----|------|------|
+| `zk://tags` | 静的 | タグ一覧 + 使用回数 |
+| `zk://recent` | 静的 | 最近のノート (1週間) |
+| `zk://recent/today` | 静的 | 今日のジャーナルエントリ |
+| `zk://health` | 静的 | ノートブックヘルスサマリー |
+| `zk://stats` | 静的 | タグ統計サマリー |
+| `zk://tags/{tag_name}` | テンプレート | 特定タグのノート一覧 |
+| `zk://note/{path}` | テンプレート | 特定ノートの内容 |
+
 ### CLI サブコマンド
 
 | コマンド | 目的 |
