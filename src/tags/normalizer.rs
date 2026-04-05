@@ -83,7 +83,10 @@ mod tests {
 
     #[test]
     fn test_collapse_hyphens() {
-        assert_eq!(default_normalizer().normalize("audio--plugin"), "audio-plugin");
+        assert_eq!(
+            default_normalizer().normalize("audio--plugin"),
+            "audio-plugin"
+        );
         assert_eq!(default_normalizer().normalize("--mcp--"), "mcp");
     }
 

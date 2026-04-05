@@ -191,9 +191,8 @@ impl ZkRunner {
         if output.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let tags: Vec<ZkTag> = serde_json::from_str(&output).map_err(|e| {
-            ZkMcpError::ParseError(format!("failed to parse tag list: {}", e))
-        })?;
+        let tags: Vec<ZkTag> = serde_json::from_str(&output)
+            .map_err(|e| ZkMcpError::ParseError(format!("failed to parse tag list: {}", e)))?;
         Ok(tags)
     }
 
@@ -315,8 +314,7 @@ impl ZkRunner {
     fn to_note(&self, raw: ZkNoteRaw) -> ZkNote {
         // Title is often empty in jsonl; extract from lead/body frontmatter
         let title = if raw.title.is_empty() {
-            extract_title_from_lead(&raw.lead)
-                .unwrap_or_else(|| raw.filename_stem.clone())
+            extract_title_from_lead(&raw.lead).unwrap_or_else(|| raw.filename_stem.clone())
         } else {
             raw.title
         };
@@ -355,9 +353,8 @@ pub fn parse_jsonl_notes(output: &str) -> Result<Vec<ZkNoteRaw>, ZkMcpError> {
         if line.is_empty() {
             continue;
         }
-        let note: ZkNoteRaw = serde_json::from_str(line).map_err(|e| {
-            ZkMcpError::ParseError(format!("failed to parse jsonl line: {}", e))
-        })?;
+        let note: ZkNoteRaw = serde_json::from_str(line)
+            .map_err(|e| ZkMcpError::ParseError(format!("failed to parse jsonl line: {}", e)))?;
         notes.push(note);
     }
     Ok(notes)
@@ -431,24 +428,19 @@ mod tests {
     #[test]
     fn test_extract_title_from_lead() {
         let lead = "---\ntitle: \"My Title\"\ncreated: 2026-01-01\ntags:\n  - dev---";
-        assert_eq!(
-            extract_title_from_lead(lead),
-            Some("My Title".to_string())
-        );
+        assert_eq!(extract_title_from_lead(lead), Some("My Title".to_string()));
     }
 
     #[test]
     fn test_extract_title_unquoted() {
         let lead = "---\ntitle: My Title\n---";
-        assert_eq!(
-            extract_title_from_lead(lead),
-            Some("My Title".to_string())
-        );
+        assert_eq!(extract_title_from_lead(lead), Some("My Title".to_string()));
     }
 
     #[test]
     fn test_extract_snippet() {
-        let body = "---\ntitle: Test\ntags:\n  - dev---\n\n# Heading\n\nFirst paragraph.\nSecond line.";
+        let body =
+            "---\ntitle: Test\ntags:\n  - dev---\n\n# Heading\n\nFirst paragraph.\nSecond line.";
         let snippet = extract_snippet(body);
         assert!(snippet.contains("First paragraph."));
     }

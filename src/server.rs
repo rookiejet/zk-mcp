@@ -1,8 +1,17 @@
 use std::sync::Arc;
 
+use rmcp::handler::server::router::prompt::PromptRouter;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::{tool, tool_handler, tool_router, ServerHandler};
+use rmcp::model::{
+    GetPromptRequestParams, GetPromptResult, ListPromptsResult, PaginatedRequestParams,
+    PromptMessage, PromptMessageRole, ServerCapabilities, ServerInfo,
+};
+use rmcp::service::RequestContext;
+use rmcp::{
+    RoleServer, ServerHandler, prompt, prompt_handler, prompt_router, tool, tool_handler,
+    tool_router,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -18,6 +27,7 @@ pub struct ZkMcpServer {
     config: Arc<Config>,
     zk_runner: Arc<ZkRunner>,
     tool_router: ToolRouter<Self>,
+    prompt_router: PromptRouter<Self>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -124,6 +134,18 @@ pub struct FindRelatedContextParams {
     pub limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KnowledgeLookupParams {
+    /// Topic to search for across the knowledge base.
+    pub topic: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProjectContextParams {
+    /// Project-related keywords (project names, technologies, etc.).
+    pub project_keywords: Vec<String>,
+}
+
 impl ZkMcpServer {
     pub fn new(config: Config) -> Self {
         let config = Arc::new(config);
@@ -132,6 +154,7 @@ impl ZkMcpServer {
             config,
             zk_runner,
             tool_router: Self::tool_router(),
+            prompt_router: Self::prompt_router(),
         }
     }
 
@@ -164,10 +187,7 @@ impl ZkMcpServer {
         name = "search_notes",
         description = "Search notes using full-text search. Supports FTS syntax (OR, NOT). Returns matching notes with title, path, date, and snippet."
     )]
-    pub async fn search_notes(
-        &self,
-        params: Parameters<SearchParams>,
-    ) -> Result<String, String> {
+    pub async fn search_notes(&self, params: Parameters<SearchParams>) -> Result<String, String> {
         let params = params.0;
         let opts = SearchOptions {
             tag: params.tag,
@@ -190,10 +210,7 @@ impl ZkMcpServer {
         name = "read_note",
         description = "Read a note's content including parsed frontmatter (title, tags, metadata) and markdown body. Path is relative to notebook root."
     )]
-    pub async fn read_note(
-        &self,
-        params: Parameters<ReadNoteParams>,
-    ) -> Result<String, String> {
+    pub async fn read_note(&self, params: Parameters<ReadNoteParams>) -> Result<String, String> {
         let params = params.0;
         let path = params.path;
         let canonical = self.validate_note_path(&path)?;
@@ -210,7 +227,10 @@ impl ZkMcpServer {
         if let Some(fm) = &parsed.frontmatter {
             let mut fm_obj = serde_json::Map::new();
             if let Some(title) = &fm.title {
-                fm_obj.insert("title".to_string(), serde_json::Value::String(title.clone()));
+                fm_obj.insert(
+                    "title".to_string(),
+                    serde_json::Value::String(title.clone()),
+                );
             }
             if let Some(created) = &fm.created {
                 fm_obj.insert(
@@ -228,10 +248,7 @@ impl ZkMcpServer {
                     ),
                 );
             }
-            response.insert(
-                "frontmatter".to_string(),
-                serde_json::Value::Object(fm_obj),
-            );
+            response.insert("frontmatter".to_string(), serde_json::Value::Object(fm_obj));
         }
 
         let content = if parsed.content.len() > self.config.general.max_content_length {
@@ -244,10 +261,7 @@ impl ZkMcpServer {
                 .last()
                 .unwrap_or(0);
             let truncated = &parsed.content[..truncate_at];
-            format!(
-                "{}\n\n[... truncated at {} chars]",
-                truncated, truncate_at
-            )
+            format!("{}\n\n[... truncated at {} chars]", truncated, truncate_at)
         } else {
             parsed.content
         };
@@ -277,10 +291,7 @@ impl ZkMcpServer {
         name = "list_notes",
         description = "List notes with optional filters: path, tag, date range, orphan status. Returns title, path, date, and word count."
     )]
-    pub async fn list_notes(
-        &self,
-        params: Parameters<ListNotesParams>,
-    ) -> Result<String, String> {
+    pub async fn list_notes(&self, params: Parameters<ListNotesParams>) -> Result<String, String> {
         let params = params.0;
         let opts = ListOptions {
             path: params.path,
@@ -382,10 +393,7 @@ impl ZkMcpServer {
             }
             // Preserve extra fields from the original frontmatter
             for (key, value) in &fm.extra {
-                fm_map.insert(
-                    serde_yaml::Value::String(key.clone()),
-                    value.clone(),
-                );
+                fm_map.insert(serde_yaml::Value::String(key.clone()), value.clone());
             }
 
             let yaml_str = serde_yaml::to_string(&fm_map)
@@ -510,10 +518,7 @@ impl ZkMcpServer {
         name = "list_tags",
         description = "List all tags in the knowledge base with their usage counts. Useful for discovering topics and browsing by category."
     )]
-    pub async fn list_tags(
-        &self,
-        params: Parameters<ListTagsParams>,
-    ) -> Result<String, String> {
+    pub async fn list_tags(&self, params: Parameters<ListTagsParams>) -> Result<String, String> {
         let params = params.0;
         let tags = self
             .zk_runner
@@ -538,10 +543,7 @@ impl ZkMcpServer {
         name = "tag_stats",
         description = "Get tag statistics: total counts, top tags by usage, and tag co-occurrence analysis (tags that frequently appear together)."
     )]
-    pub async fn tag_stats(
-        &self,
-        params: Parameters<TagStatsParams>,
-    ) -> Result<String, String> {
+    pub async fn tag_stats(&self, params: Parameters<TagStatsParams>) -> Result<String, String> {
         let params = params.0;
         let top_n = params.top_n.unwrap_or(20);
 
@@ -643,7 +645,8 @@ impl ZkMcpServer {
             .map_err(|e| e.to_string())?;
 
         // Score by keyword match count (title, snippet, and tags)
-        let keywords_lower: Vec<String> = params.keywords.iter().map(|k| k.to_lowercase()).collect();
+        let keywords_lower: Vec<String> =
+            params.keywords.iter().map(|k| k.to_lowercase()).collect();
         let mut scored: Vec<(serde_json::Value, usize)> = notes
             .into_iter()
             .map(|note| {
@@ -667,11 +670,8 @@ impl ZkMcpServer {
             .collect();
 
         scored.sort_by(|a, b| b.1.cmp(&a.1));
-        let results: Vec<serde_json::Value> = scored
-            .into_iter()
-            .take(limit)
-            .map(|(v, _)| v)
-            .collect();
+        let results: Vec<serde_json::Value> =
+            scored.into_iter().take(limit).map(|(v, _)| v).collect();
 
         serde_json::to_string_pretty(&results).map_err(|e| e.to_string())
     }
@@ -722,7 +722,10 @@ impl ZkMcpServer {
                 .filter(|n| n.word_count < threshold)
                 .take(limit)
                 .collect();
-            response.insert("stubs".to_string(), serde_json::to_value(&stubs).unwrap_or_default());
+            response.insert(
+                "stubs".to_string(),
+                serde_json::to_value(&stubs).unwrap_or_default(),
+            );
         }
 
         if run_orphans {
@@ -758,5 +761,147 @@ impl ZkMcpServer {
     }
 }
 
+#[prompt_router]
+impl ZkMcpServer {
+    #[prompt(
+        name = "daily_review",
+        description = "Summarize today's notes, extract tasks, decisions, and learnings"
+    )]
+    pub async fn daily_review(&self) -> Result<GetPromptResult, rmcp::ErrorData> {
+        Ok(GetPromptResult::new(vec![PromptMessage::new_text(
+            PromptMessageRole::User,
+            "Please review today's notes and provide a structured summary.\n\n\
+             Steps:\n\
+             1. Use `get_recent_notes` with period \"today\" to find today's notes\n\
+             2. Use `read_note` to read the content of each note\n\
+             3. Structure the output as:\n\
+                - **Tasks** (action items, TODOs found in notes)\n\
+                - **Decisions** (decisions made or recorded)\n\
+                - **Learnings** (new knowledge, insights)\n\
+                - **Open Questions** (unresolved items)\n\n\
+             If no notes exist for today, say so and suggest creating one.",
+        )])
+        .with_description("Review today's notes and extract actionable items"))
+    }
+
+    #[prompt(
+        name = "knowledge_lookup",
+        description = "Cross-search past knowledge on a specific topic"
+    )]
+    pub async fn knowledge_lookup(
+        &self,
+        Parameters(params): Parameters<KnowledgeLookupParams>,
+    ) -> Result<GetPromptResult, rmcp::ErrorData> {
+        Ok(GetPromptResult::new(vec![PromptMessage::new_text(
+            PromptMessageRole::User,
+            format!(
+                "Search the knowledge base for information about \"{topic}\" and provide an integrated summary.\n\n\
+                 Steps:\n\
+                 1. Use `search_notes` with query \"{topic}\" to find relevant notes\n\
+                 2. For the top 3-5 results, use `get_backlinks` to discover connected notes\n\
+                 3. Use `read_note` on the most relevant notes (including backlinked ones)\n\
+                 4. Synthesize the information into a coherent summary covering:\n\
+                    - Key facts and decisions about {topic}\n\
+                    - Related topics and connections\n\
+                    - Timeline of notes (when knowledge was captured)\n\
+                    - Any gaps or areas that could use more documentation",
+                topic = params.topic,
+            ),
+        )])
+        .with_description(format!("Look up knowledge about: {}", params.topic)))
+    }
+
+    #[prompt(
+        name = "note_from_conversation",
+        description = "Structure the current conversation into a zk note"
+    )]
+    pub async fn note_from_conversation(&self) -> Result<GetPromptResult, rmcp::ErrorData> {
+        Ok(GetPromptResult::new(vec![PromptMessage::new_text(
+            PromptMessageRole::User,
+            "Please structure the key insights from our conversation into a zk note.\n\n\
+             Steps:\n\
+             1. Extract from the conversation:\n\
+                - **Decisions** made\n\
+                - **Learnings** (new knowledge, solutions found)\n\
+                - **Open Questions** remaining\n\
+                - **References** (URLs, library names, etc.)\n\
+             2. Determine appropriate tags based on the topics discussed\n\
+             3. Use `create_note` with:\n\
+                - A descriptive title summarizing the main topic\n\
+                - Structured markdown content with the sections above\n\
+                - Tags (the tag pipeline will normalize them)\n\
+             4. After creation, use `search_notes` to find related existing notes\n\
+             5. Suggest links to related notes that could be added\n\n\
+             Note: If create_note returns `needs_review` tags, ask me to confirm before proceeding.",
+        )])
+        .with_description("Convert conversation insights into a knowledge note"))
+    }
+
+    #[prompt(
+        name = "weekly_retrospective",
+        description = "Weekly activity review with knowledge growth analysis"
+    )]
+    pub async fn weekly_retrospective(&self) -> Result<GetPromptResult, rmcp::ErrorData> {
+        Ok(GetPromptResult::new(vec![PromptMessage::new_text(
+            PromptMessageRole::User,
+            "Please provide a weekly retrospective of my knowledge base activity.\n\n\
+             Steps:\n\
+             1. Use `get_recent_notes` with period \"this week\" to get all notes from this week\n\
+             2. Use `tag_stats` to see tag distribution and trends\n\
+             3. Use `notebook_health` with checks [\"stubs\", \"orphans\"] to identify maintenance needs\n\
+             4. Structure the output as:\n\
+                - **This Week's Themes** (main topics based on tags and content)\n\
+                - **Notes Created** (count and brief list)\n\
+                - **Key Insights** (most important learnings/decisions)\n\
+                - **Knowledge Graph Health**:\n\
+                  - Stub notes that need expanding\n\
+                  - Orphan notes that need linking\n\
+                - **Suggested Focus Areas** for next week (based on gaps and trends)",
+        )])
+        .with_description("Review this week's activity and knowledge growth"))
+    }
+
+    #[prompt(
+        name = "project_context",
+        description = "Load project-related knowledge as context"
+    )]
+    pub async fn project_context(
+        &self,
+        Parameters(params): Parameters<ProjectContextParams>,
+    ) -> Result<GetPromptResult, rmcp::ErrorData> {
+        let keywords_display = params.project_keywords.join(", ");
+        let keywords_json = serde_json::to_string(&params.project_keywords)
+            .unwrap_or_else(|_| format!("{:?}", params.project_keywords));
+        Ok(GetPromptResult::new(vec![PromptMessage::new_text(
+            PromptMessageRole::User,
+            format!(
+                "Load relevant knowledge for the project context: [{keywords}]\n\n\
+                 Steps:\n\
+                 1. Use `find_related_context` with keywords {keywords_json}\n\
+                 2. Use `read_note` on the top 5 most relevant results\n\
+                 3. Present the knowledge as project context:\n\
+                    - **Previous Decisions** relevant to this project\n\
+                    - **Technical Notes** (patterns, gotchas, solutions)\n\
+                    - **Related Resources** (links, references)\n\
+                    - **Open Questions** from past work\n\n\
+                 Focus on actionable knowledge that helps with current development.",
+                keywords = keywords_display,
+                keywords_json = keywords_json,
+            ),
+        )])
+        .with_description(format!("Load context for: {}", keywords_display)))
+    }
+}
+
 #[tool_handler]
-impl ServerHandler for ZkMcpServer {}
+#[prompt_handler]
+impl ServerHandler for ZkMcpServer {
+    fn get_info(&self) -> ServerInfo {
+        ServerInfo::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_prompts()
+                .build(),
+        )
+    }
+}
