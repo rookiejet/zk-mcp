@@ -185,7 +185,7 @@ impl ZkMcpServer {
     async fn read_resource_tags(&self) -> Result<String, rmcp::ErrorData> {
         let tags = self
             .zk_runner
-            .list_tags(Some("count"))
+            .list_tags(Some("note-count"))
             .await
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
         let simplified: Vec<serde_json::Value> = tags
@@ -255,7 +255,7 @@ impl ZkMcpServer {
     async fn read_resource_stats(&self) -> Result<String, rmcp::ErrorData> {
         let tags = self
             .zk_runner
-            .list_tags(Some("count"))
+            .list_tags(Some("note-count"))
             .await
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
         let top_tags: Vec<serde_json::Value> = tags
@@ -704,7 +704,7 @@ impl ZkMcpServer {
 
         let tags = self
             .zk_runner
-            .list_tags(Some("count"))
+            .list_tags(Some("note-count"))
             .await
             .map_err(|e| e.to_string())?;
 
