@@ -84,3 +84,66 @@ impl TagPipeline {
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_pipeline() -> TagPipeline {
+        let config = TagsConfig::default();
+        let existing = vec![
+            ("rust".to_string(), 20),
+            ("dev".to_string(), 100),
+            ("typescript".to_string(), 5),
+            ("playcanvas".to_string(), 10),
+        ];
+        TagPipeline::new(&config, existing)
+    }
+
+    #[test]
+    fn test_pipeline_normalize_and_accept() {
+        let pipeline = test_pipeline();
+        let result = pipeline.process(&["Rust".to_string()]);
+        assert!(result.accepted.contains(&"rust".to_string()));
+        assert!(result.new_tags.is_empty());
+        assert!(result.needs_review.is_empty());
+    }
+
+    #[test]
+    fn test_pipeline_alias_resolution() {
+        let mut config = TagsConfig::default();
+        config
+            .aliases
+            .insert("ts".to_string(), "typescript".to_string());
+        let existing = vec![("typescript".to_string(), 5)];
+        let pipeline = TagPipeline::new(&config, existing);
+        let result = pipeline.process(&["ts".to_string()]);
+        assert!(result.accepted.contains(&"typescript".to_string()));
+    }
+
+    #[test]
+    fn test_pipeline_new_tag() {
+        let pipeline = test_pipeline();
+        let result = pipeline.process(&["brand-new-topic".to_string()]);
+        assert!(result.new_tags.contains(&"brand-new-topic".to_string()));
+        assert!(result.accepted.is_empty());
+    }
+
+    #[test]
+    fn test_pipeline_similar_found() {
+        let pipeline = test_pipeline();
+        // "rust" exists; "rustt" should trigger fuzzy match
+        let result = pipeline.process(&["rustt".to_string()]);
+        assert!(!result.needs_review.is_empty());
+        assert_eq!(result.needs_review[0].normalized, "rustt");
+    }
+
+    #[test]
+    fn test_pipeline_transformation_tracking() {
+        let pipeline = test_pipeline();
+        let result = pipeline.process(&["RUST".to_string()]);
+        assert!(!result.transformations.is_empty());
+        assert_eq!(result.transformations[0].original, "RUST");
+        assert_eq!(result.transformations[0].result, "rust");
+    }
+}

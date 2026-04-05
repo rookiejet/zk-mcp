@@ -140,4 +140,23 @@ Body text."#;
         let fm = parsed.frontmatter.unwrap();
         assert_eq!(fm.title.unwrap(), "BOM Test");
     }
+
+    #[test]
+    fn test_frontmatter_without_tags() {
+        let input = "---\ntitle: No Tags\ncreated: 2026-01-01\n---\nBody text";
+        let parsed = parse_note(input);
+        let fm = parsed.frontmatter.unwrap();
+        assert_eq!(fm.title.unwrap(), "No Tags");
+        assert!(fm.tags.is_none());
+        assert_eq!(parsed.content, "Body text");
+    }
+
+    #[test]
+    fn test_frontmatter_with_empty_body() {
+        let input = "---\ntitle: Empty Body\n---\n";
+        let parsed = parse_note(input);
+        let fm = parsed.frontmatter.unwrap();
+        assert_eq!(fm.title.unwrap(), "Empty Body");
+        assert!(parsed.content.trim().is_empty());
+    }
 }
