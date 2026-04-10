@@ -150,7 +150,7 @@ toml = "0.8"
 実装: zk list --created-after "{period}" --sort created- --limit {limit}
 ```
 
-#### 7. `update_note` — 既存ノートの内容更新
+#### 8. `update_note` — 既存ノートの内容更新
 
 ```
 入力: path, content, preserve_frontmatter? (default: true)
@@ -164,7 +164,7 @@ toml = "0.8"
 
 フロントマターを保持しつつ本文を更新する。CRUD の Update 操作。
 
-#### 8. `delete_note` — ノート削除
+#### 9. `delete_note` — ノート削除
 
 ```
 入力: path, confirm (必須、true を要求)
@@ -181,6 +181,66 @@ toml = "0.8"
 ```
 
 安全弁として `confirm: true` を必須とし、バックリンクがある場合は警告情報も返す。
+
+#### 10. `update_frontmatter` — フロントマターのアトミック編集
+
+```
+入力: path, set? (key-value マップ), delete? (キー配列), add_tags? (配列), remove_tags? (配列)
+実装:
+  1. validate_note_path でパス検証
+  2. 既存ファイルを読み取り → frontmatter パース
+  3. set: 指定キーの値を追加/上書き
+  4. delete: 指定キーを削除
+  5. add_tags: TagPipeline を通してタグ追加
+  6. remove_tags: 指定タグを削除
+  7. frontmatter を再構築して書き戻し（本文は保持）
+出力: { path, frontmatter (更新後), tag_pipeline_result? }
+```
+
+タグ操作時は TagPipeline を適用し、正規化・バリデーション結果を返す。
+
+#### 11. `move_note` — ノートの移動・リネーム
+
+```
+入力: path, new_path
+実装:
+  1. validate_note_path で元パス検証
+  2. 移動先の親ディレクトリが存在しなければ作成
+  3. tokio::fs::rename で移動
+  4. get_backlinks で被リンクを確認し、警告として返す
+出力: {
+    old_path, new_path,
+    had_backlinks: bool,
+    backlink_sources: [{ path, title }]  // リンク更新が必要なノート
+  }
+```
+
+リンク自動更新は複雑なため、警告のみ返して呼び出し側に委ねる。
+
+### Utility Tools (Phase 5)
+
+#### 12. `batch_read_notes` — 複数ノートの一括読み取り
+
+```
+入力: paths (配列), include_backlinks? (default: false)
+実装: 全パスを並列に tokio::fs::read_to_string + frontmatter パース
+出力: [{ path, frontmatter, content, backlinks? }]
+```
+
+MCP Prompt の内部でも活用でき、ラウンドトリップ削減に寄与。
+
+#### 13. `list_directories` — ディレクトリ構造の閲覧
+
+```
+入力: path? (default: ルート), depth? (default: 1)
+実装: tokio::fs::read_dir で再帰的にディレクトリを列挙
+出力: [{
+    path, type ("directory" | "file"),
+    children?: [...]  // depth > 1 の場合
+  }]
+```
+
+ノートブックのフォルダ構造を把握するためのツール。
 
 ### Analysis Tools (Phase 3)
 
