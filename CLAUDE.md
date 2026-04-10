@@ -51,6 +51,8 @@ Implemented (Phase 1-3):
 | `get_recent_notes` | 最近のノート取得 | `zk list --created-after --sort created-` |
 | `get_backlinks` | リンクグラフ (incoming/outgoing) | `zk list --link-to` / `--linked-by` |
 | `create_note` | ノート新規作成 + TagPipeline | `zk new --print-path` + `tokio::fs` |
+| `update_note` | 既存ノートの内容更新 | `tokio::fs` + frontmatter 保持オプション |
+| `delete_note` | ノート削除 (confirm必須 + バックリンク警告) | `tokio::fs::remove_file` + backlink check |
 | `append_note` | ノート追記 | `tokio::fs::OpenOptions (append)` |
 | `notebook_health` | ヘルスチェック (stubs/orphans/tagless) | `zk list` + Rust フィルタ |
 | `tag_stats` | タグ統計 + 共起分析 | `zk tag list` + 全ノート分析 |

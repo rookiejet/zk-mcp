@@ -115,6 +115,25 @@ pub struct AppendNoteParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateNoteParams {
+    /// Path to the note relative to notebook root.
+    pub path: String,
+    /// New markdown content for the note body.
+    pub content: String,
+    /// If true (default), keep the existing YAML frontmatter and only replace the body.
+    /// If false, overwrite the entire file with content.
+    pub preserve_frontmatter: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeleteNoteParams {
+    /// Path to the note relative to notebook root.
+    pub path: String,
+    /// Must be set to true to confirm deletion. This is a safety mechanism.
+    pub confirm: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct NotebookHealthParams {
     /// Which checks to run. Options: "stubs", "orphans", "tagless". Default: all.
     pub checks: Option<Vec<String>>,
@@ -144,8 +163,8 @@ pub struct KnowledgeLookupParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ProjectContextParams {
-    /// Project-related keywords (project names, technologies, etc.).
-    pub project_keywords: Vec<String>,
+    /// Comma-separated project keywords (e.g. "rust, mcp, zk").
+    pub project_keywords: String,
 }
 
 impl ZkMcpServer {
@@ -914,6 +933,133 @@ impl ZkMcpServer {
 
         serde_json::to_string_pretty(&response).map_err(|e| e.to_string())
     }
+
+    #[tool(
+        name = "update_note",
+        description = "Update an existing note's content. By default, preserves the YAML frontmatter and replaces only the body. Set preserve_frontmatter to false to overwrite the entire file."
+    )]
+    pub async fn update_note(
+        &self,
+        params: Parameters<UpdateNoteParams>,
+    ) -> Result<String, String> {
+        let params = params.0;
+        let canonical = self.validate_note_path(&params.path)?;
+        let preserve = params.preserve_frontmatter.unwrap_or(true);
+
+        let output = if preserve {
+            let raw = tokio::fs::read_to_string(&canonical)
+                .await
+                .map_err(|e| format!("Failed to read note: {}", e))?;
+            let parsed = frontmatter::parse_note(&raw);
+
+            if let Some(fm) = &parsed.frontmatter {
+                // Rebuild frontmatter YAML
+                let mut fm_map = serde_yaml::Mapping::new();
+                if let Some(title) = &fm.title {
+                    fm_map.insert(
+                        serde_yaml::Value::String("title".to_string()),
+                        serde_yaml::Value::String(title.clone()),
+                    );
+                }
+                if let Some(created) = &fm.created {
+                    fm_map.insert(
+                        serde_yaml::Value::String("created".to_string()),
+                        serde_yaml::Value::String(created.clone()),
+                    );
+                }
+                if let Some(tags) = &fm.tags
+                    && !tags.is_empty()
+                {
+                    let tag_seq: Vec<serde_yaml::Value> = tags
+                        .iter()
+                        .map(|t| serde_yaml::Value::String(t.clone()))
+                        .collect();
+                    fm_map.insert(
+                        serde_yaml::Value::String("tags".to_string()),
+                        serde_yaml::Value::Sequence(tag_seq),
+                    );
+                }
+                for (key, value) in &fm.extra {
+                    fm_map.insert(serde_yaml::Value::String(key.clone()), value.clone());
+                }
+
+                let yaml_str = serde_yaml::to_string(&fm_map)
+                    .map_err(|e| format!("Failed to serialize frontmatter: {}", e))?;
+                let mut out = format!("---\n{}---\n", yaml_str);
+                if !params.content.is_empty() {
+                    out.push('\n');
+                    out.push_str(&params.content);
+                    if !params.content.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+                out
+            } else {
+                // No frontmatter in original — just write the new content
+                let mut out = params.content.clone();
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out
+            }
+        } else {
+            let mut out = params.content.clone();
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out
+        };
+
+        let bytes_written = output.len();
+        tokio::fs::write(&canonical, &output)
+            .await
+            .map_err(|e| format!("Failed to write note: {}", e))?;
+
+        let response = serde_json::json!({
+            "path": params.path,
+            "bytes_written": bytes_written,
+        });
+        serde_json::to_string_pretty(&response).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "delete_note",
+        description = "Delete a note from the notebook. Requires confirm=true as a safety mechanism. Returns backlink information so the caller can update referencing notes."
+    )]
+    pub async fn delete_note(
+        &self,
+        params: Parameters<DeleteNoteParams>,
+    ) -> Result<String, String> {
+        let params = params.0;
+
+        if !params.confirm {
+            return Err(
+                "Deletion requires confirm=true. This is a destructive operation.".to_string(),
+            );
+        }
+
+        let canonical = self.validate_note_path(&params.path)?;
+
+        // Check for backlinks before deletion
+        let backlink_sources: Vec<crate::zk_runner::ZkNote> = self
+            .zk_runner
+            .get_links_to(&params.path, None)
+            .await
+            .unwrap_or_default();
+        let had_backlinks = !backlink_sources.is_empty();
+
+        tokio::fs::remove_file(&canonical)
+            .await
+            .map_err(|e| format!("Failed to delete note: {}", e))?;
+
+        let response = serde_json::json!({
+            "path": params.path,
+            "deleted": true,
+            "had_backlinks": had_backlinks,
+            "backlink_sources": backlink_sources,
+        });
+        serde_json::to_string_pretty(&response).map_err(|e| e.to_string())
+    }
 }
 
 #[prompt_router]
@@ -1024,9 +1170,34 @@ impl ZkMcpServer {
         &self,
         Parameters(params): Parameters<ProjectContextParams>,
     ) -> Result<GetPromptResult, rmcp::ErrorData> {
-        let keywords_display = params.project_keywords.join(", ");
-        let keywords_json = serde_json::to_string(&params.project_keywords)
-            .unwrap_or_else(|_| format!("{:?}", params.project_keywords));
+        let keywords: Vec<String> = params
+            .project_keywords
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        if keywords.is_empty() {
+            return Ok(GetPromptResult::new(vec![PromptMessage::new_text(
+                PromptMessageRole::User,
+                "Load relevant knowledge for the current project context.\n\n\
+                 Steps:\n\
+                 1. Use `get_recent_notes` to find recent activity\n\
+                 2. Use `read_note` on the top 5 most relevant results\n\
+                 3. Present the knowledge as project context:\n\
+                    - **Previous Decisions** relevant to this project\n\
+                    - **Technical Notes** (patterns, gotchas, solutions)\n\
+                    - **Related Resources** (links, references)\n\
+                    - **Open Questions** from past work\n\n\
+                 Focus on actionable knowledge that helps with current development."
+                    .to_string(),
+            )])
+            .with_description("Load general project context".to_string()));
+        }
+
+        let keywords_display = keywords.join(", ");
+        let keywords_json = serde_json::to_string(&keywords)
+            .unwrap_or_else(|_| format!("{:?}", keywords));
         Ok(GetPromptResult::new(vec![PromptMessage::new_text(
             PromptMessageRole::User,
             format!(
