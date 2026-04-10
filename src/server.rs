@@ -134,6 +134,44 @@ pub struct DeleteNoteParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateFrontmatterParams {
+    /// Path to the note relative to notebook root.
+    pub path: String,
+    /// Key-value pairs to set/overwrite in frontmatter (e.g., {"status": "done"}).
+    pub set: Option<std::collections::HashMap<String, serde_json::Value>>,
+    /// Keys to remove from frontmatter (e.g., ["draft", "status"]).
+    pub delete: Option<Vec<String>>,
+    /// Tags to add (processed through the tag pipeline for normalization).
+    pub add_tags: Option<Vec<String>>,
+    /// Tags to remove.
+    pub remove_tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MoveNoteParams {
+    /// Current path to the note relative to notebook root.
+    pub path: String,
+    /// New path relative to notebook root.
+    pub new_path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BatchReadNotesParams {
+    /// Paths to notes relative to notebook root.
+    pub paths: Vec<String>,
+    /// Whether to include backlinks for each note (default: false).
+    pub include_backlinks: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ListDirectoriesParams {
+    /// Path relative to notebook root (default: root).
+    pub path: Option<String>,
+    /// Maximum directory depth to traverse (default: 1).
+    pub depth: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct NotebookHealthParams {
     /// Which checks to run. Options: "stubs", "orphans", "tagless". Default: all.
     pub checks: Option<Vec<String>>,
@@ -199,6 +237,67 @@ impl ZkMcpServer {
             return Err(format!("Path traversal not allowed: {}", relative_path));
         }
         Ok(canonical)
+    }
+
+    /// Read a single note and return it as a JSON value (used by batch_read_notes).
+    async fn read_single_note(
+        &self,
+        path: &str,
+        include_backlinks: bool,
+    ) -> Result<serde_json::Value, String> {
+        let canonical = self.validate_note_path(path)?;
+        let raw = tokio::fs::read_to_string(&canonical)
+            .await
+            .map_err(|e| format!("Failed to read note: {}", e))?;
+        let parsed = frontmatter::parse_note(&raw);
+
+        let mut response = serde_json::Map::new();
+        response.insert("path".to_string(), serde_json::Value::String(path.to_string()));
+
+        if let Some(fm) = &parsed.frontmatter {
+            let mut fm_obj = serde_json::Map::new();
+            if let Some(title) = &fm.title {
+                fm_obj.insert("title".to_string(), serde_json::Value::String(title.clone()));
+            }
+            if let Some(created) = &fm.created {
+                fm_obj.insert("created".to_string(), serde_json::Value::String(created.clone()));
+            }
+            if let Some(tags) = &fm.tags {
+                fm_obj.insert(
+                    "tags".to_string(),
+                    serde_json::Value::Array(
+                        tags.iter().map(|t| serde_json::Value::String(t.clone())).collect(),
+                    ),
+                );
+            }
+            response.insert("frontmatter".to_string(), serde_json::Value::Object(fm_obj));
+        }
+
+        let content = if parsed.content.len() > self.config.general.max_content_length {
+            let truncate_at = parsed
+                .content
+                .char_indices()
+                .map(|(i, _)| i)
+                .take_while(|&i| i <= self.config.general.max_content_length)
+                .last()
+                .unwrap_or(0);
+            let truncated = &parsed.content[..truncate_at];
+            format!("{}\n\n[... truncated at {} chars]", truncated, truncate_at)
+        } else {
+            parsed.content
+        };
+        response.insert("content".to_string(), serde_json::Value::String(content));
+
+        if include_backlinks
+            && let Ok(incoming) = self.zk_runner.get_links_to(path, Some(10)).await
+        {
+            response.insert(
+                "backlinks".to_string(),
+                serde_json::to_value(&incoming).unwrap_or_default(),
+            );
+        }
+
+        Ok(serde_json::Value::Object(response))
     }
 
     async fn read_resource_tags(&self) -> Result<String, rmcp::ErrorData> {
@@ -1060,6 +1159,380 @@ impl ZkMcpServer {
         });
         serde_json::to_string_pretty(&response).map_err(|e| e.to_string())
     }
+
+    #[tool(
+        name = "update_frontmatter",
+        description = "Atomically update a note's YAML frontmatter. Supports setting/deleting fields and adding/removing tags. Tags are processed through the normalization pipeline. The note body is preserved."
+    )]
+    pub async fn update_frontmatter(
+        &self,
+        params: Parameters<UpdateFrontmatterParams>,
+    ) -> Result<String, String> {
+        let params = params.0;
+        let canonical = self.validate_note_path(&params.path)?;
+
+        let raw = tokio::fs::read_to_string(&canonical)
+            .await
+            .map_err(|e| format!("Failed to read note: {}", e))?;
+        let parsed = frontmatter::parse_note(&raw);
+        let mut fm = parsed.frontmatter.unwrap_or_default();
+
+        // Process add_tags through TagPipeline
+        let tag_result = if let Some(ref add_tags) = params.add_tags {
+            let existing_tags = self
+                .zk_runner
+                .list_tags(None)
+                .await
+                .map_err(|e| e.to_string())?;
+            let existing: Vec<(String, u32)> = existing_tags
+                .into_iter()
+                .map(|t| (t.name, t.note_count))
+                .collect();
+            let pipeline = TagPipeline::new(&self.config.tags, existing);
+            Some(pipeline.process(add_tags))
+        } else {
+            None
+        };
+
+        // Apply tag changes
+        let mut tags = fm.tags.unwrap_or_default();
+        if let Some(ref result) = tag_result {
+            tags.extend(result.accepted.clone());
+            tags.extend(result.new_tags.clone());
+        }
+        if let Some(ref remove) = params.remove_tags {
+            tags.retain(|t| !remove.contains(t));
+        }
+        tags.dedup();
+        fm.tags = if tags.is_empty() { None } else { Some(tags) };
+
+        // Apply set fields
+        if let Some(ref set_fields) = params.set {
+            for (key, value) in set_fields {
+                // Skip known frontmatter fields that have dedicated handling
+                match key.as_str() {
+                    "tags" => continue, // use add_tags/remove_tags instead
+                    "title" => {
+                        if let Some(s) = value.as_str() {
+                            fm.title = Some(s.to_string());
+                        }
+                        continue;
+                    }
+                    "created" => {
+                        if let Some(s) = value.as_str() {
+                            fm.created = Some(s.to_string());
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                let yaml_value = json_to_yaml(value);
+                fm.extra.insert(key.clone(), yaml_value);
+            }
+        }
+
+        // Apply delete fields
+        if let Some(ref delete_keys) = params.delete {
+            for key in delete_keys {
+                match key.as_str() {
+                    "title" => fm.title = None,
+                    "created" => fm.created = None,
+                    "tags" => fm.tags = None,
+                    _ => {
+                        fm.extra.remove(key);
+                    }
+                }
+            }
+        }
+
+        // Rebuild frontmatter
+        let mut fm_map = serde_yaml::Mapping::new();
+        if let Some(title) = &fm.title {
+            fm_map.insert(
+                serde_yaml::Value::String("title".to_string()),
+                serde_yaml::Value::String(title.clone()),
+            );
+        }
+        if let Some(created) = &fm.created {
+            fm_map.insert(
+                serde_yaml::Value::String("created".to_string()),
+                serde_yaml::Value::String(created.clone()),
+            );
+        }
+        if let Some(tags) = &fm.tags
+            && !tags.is_empty()
+        {
+            let tag_seq: Vec<serde_yaml::Value> = tags
+                .iter()
+                .map(|t| serde_yaml::Value::String(t.clone()))
+                .collect();
+            fm_map.insert(
+                serde_yaml::Value::String("tags".to_string()),
+                serde_yaml::Value::Sequence(tag_seq),
+            );
+        }
+        for (key, value) in &fm.extra {
+            fm_map.insert(serde_yaml::Value::String(key.clone()), value.clone());
+        }
+
+        let yaml_str = serde_yaml::to_string(&fm_map)
+            .map_err(|e| format!("Failed to serialize frontmatter: {}", e))?;
+        let mut output = format!("---\n{}---\n", yaml_str);
+        if !parsed.content.is_empty() {
+            output.push('\n');
+            output.push_str(&parsed.content);
+            if !parsed.content.ends_with('\n') {
+                output.push('\n');
+            }
+        }
+
+        tokio::fs::write(&canonical, &output)
+            .await
+            .map_err(|e| format!("Failed to write note: {}", e))?;
+
+        // Build response with updated frontmatter
+        let mut response = serde_json::json!({
+            "path": params.path,
+            "frontmatter": {
+                "title": fm.title,
+                "created": fm.created,
+                "tags": fm.tags,
+            },
+        });
+        if let Some(result) = tag_result {
+            response["tag_pipeline_result"] = serde_json::to_value(&result).unwrap_or_default();
+        }
+
+        serde_json::to_string_pretty(&response).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "move_note",
+        description = "Move or rename a note within the notebook. Returns backlink information for notes that may need their links updated."
+    )]
+    pub async fn move_note(
+        &self,
+        params: Parameters<MoveNoteParams>,
+    ) -> Result<String, String> {
+        let params = params.0;
+        let canonical_src = self.validate_note_path(&params.path)?;
+
+        // Verify new_path stays within notebook
+        let abs_new = self.zk_runner.notebook_dir().join(&params.new_path);
+        let notebook_canonical = self
+            .zk_runner
+            .notebook_dir()
+            .canonicalize()
+            .map_err(|e| format!("Failed to resolve notebook dir: {}", e))?;
+
+        // Check that the new path would be inside the notebook
+        // (we can't canonicalize it yet since it doesn't exist, so check the parent)
+        if let Some(parent) = abs_new.parent() {
+            if !parent.exists() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| format!("Failed to create directory: {}", e))?;
+            }
+            let parent_canonical = parent
+                .canonicalize()
+                .map_err(|e| format!("Failed to resolve destination: {}", e))?;
+            if !parent_canonical.starts_with(&notebook_canonical) {
+                return Err(format!(
+                    "Destination path traversal not allowed: {}",
+                    params.new_path
+                ));
+            }
+        }
+
+        // Check destination doesn't already exist
+        if abs_new.exists() {
+            return Err(format!(
+                "Destination already exists: {}",
+                params.new_path
+            ));
+        }
+
+        // Check backlinks before moving
+        let backlink_sources: Vec<crate::zk_runner::ZkNote> = self
+            .zk_runner
+            .get_links_to(&params.path, None)
+            .await
+            .unwrap_or_default();
+        let had_backlinks = !backlink_sources.is_empty();
+
+        tokio::fs::rename(&canonical_src, &abs_new)
+            .await
+            .map_err(|e| format!("Failed to move note: {}", e))?;
+
+        let response = serde_json::json!({
+            "old_path": params.path,
+            "new_path": params.new_path,
+            "had_backlinks": had_backlinks,
+            "backlink_sources": backlink_sources,
+        });
+        serde_json::to_string_pretty(&response).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "batch_read_notes",
+        description = "Read multiple notes at once. Returns an array of note contents with parsed frontmatter. More efficient than calling read_note multiple times."
+    )]
+    pub async fn batch_read_notes(
+        &self,
+        params: Parameters<BatchReadNotesParams>,
+    ) -> Result<String, String> {
+        let params = params.0;
+        let include_backlinks = params.include_backlinks.unwrap_or(false);
+
+        let futures: Vec<_> = params
+            .paths
+            .iter()
+            .map(|path| self.read_single_note(path, include_backlinks))
+            .collect();
+
+        let results = futures::future::join_all(futures).await;
+
+        let notes: Vec<serde_json::Value> = params
+            .paths
+            .iter()
+            .zip(results)
+            .map(|(path, result)| match result {
+                Ok(value) => value,
+                Err(e) => serde_json::json!({
+                    "path": path,
+                    "error": e,
+                }),
+            })
+            .collect();
+
+        serde_json::to_string_pretty(&notes).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "list_directories",
+        description = "List the directory structure of the notebook. Useful for understanding how notes are organized (e.g., journal/, notes/, projects/)."
+    )]
+    pub async fn list_directories(
+        &self,
+        params: Parameters<ListDirectoriesParams>,
+    ) -> Result<String, String> {
+        let params = params.0;
+        let depth = params.depth.unwrap_or(1);
+        let base = if let Some(ref p) = params.path {
+            self.zk_runner.notebook_dir().join(p)
+        } else {
+            self.zk_runner.notebook_dir().to_path_buf()
+        };
+
+        // Validate path is within notebook
+        let canonical = base
+            .canonicalize()
+            .map_err(|e| format!("Failed to resolve path: {}", e))?;
+        let notebook_canonical = self
+            .zk_runner
+            .notebook_dir()
+            .canonicalize()
+            .map_err(|e| format!("Failed to resolve notebook dir: {}", e))?;
+        if !canonical.starts_with(&notebook_canonical) {
+            return Err("Path traversal not allowed".to_string());
+        }
+
+        let entries = list_dir_recursive(&canonical, &notebook_canonical, depth).await?;
+        serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())
+    }
+}
+
+/// Convert a serde_json::Value to serde_yaml::Value.
+fn json_to_yaml(value: &serde_json::Value) -> serde_yaml::Value {
+    match value {
+        serde_json::Value::Null => serde_yaml::Value::Null,
+        serde_json::Value::Bool(b) => serde_yaml::Value::Bool(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                serde_yaml::Value::Number(serde_yaml::Number::from(i))
+            } else if let Some(f) = n.as_f64() {
+                serde_yaml::Value::Number(serde_yaml::Number::from(f))
+            } else {
+                serde_yaml::Value::String(n.to_string())
+            }
+        }
+        serde_json::Value::String(s) => serde_yaml::Value::String(s.clone()),
+        serde_json::Value::Array(arr) => {
+            serde_yaml::Value::Sequence(arr.iter().map(json_to_yaml).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut m = serde_yaml::Mapping::new();
+            for (k, v) in map {
+                m.insert(serde_yaml::Value::String(k.clone()), json_to_yaml(v));
+            }
+            serde_yaml::Value::Mapping(m)
+        }
+    }
+}
+
+/// Recursively list directory entries up to a given depth.
+fn list_dir_recursive<'a>(
+    dir: &'a std::path::Path,
+    notebook_root: &'a std::path::Path,
+    depth: usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<serde_json::Value>, String>> + Send + 'a>> {
+    Box::pin(async move {
+    let mut entries = Vec::new();
+    let mut read_dir = tokio::fs::read_dir(dir)
+        .await
+        .map_err(|e| format!("Failed to read directory: {}", e))?;
+
+    let mut items = Vec::new();
+    while let Some(entry) = read_dir
+        .next_entry()
+        .await
+        .map_err(|e| format!("Failed to read entry: {}", e))?
+    {
+        let name = entry.file_name().to_string_lossy().to_string();
+        // Skip hidden files/dirs and .zk directory
+        if name.starts_with('.') {
+            continue;
+        }
+        items.push(entry);
+    }
+
+    // Sort entries by name for consistent output
+    items.sort_by_key(|a| a.file_name());
+
+    for entry in items {
+        let file_type = entry
+            .file_type()
+            .await
+            .map_err(|e| format!("Failed to get file type: {}", e))?;
+        let rel_path = entry
+            .path()
+            .strip_prefix(notebook_root)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| entry.file_name().to_string_lossy().to_string());
+
+        if file_type.is_dir() {
+            let mut dir_entry = serde_json::json!({
+                "path": rel_path,
+                "type": "directory",
+                "name": entry.file_name().to_string_lossy(),
+            });
+            if depth > 1 {
+                let children =
+                    list_dir_recursive(&entry.path(), notebook_root, depth - 1).await?;
+                dir_entry["children"] = serde_json::Value::Array(children);
+            }
+            entries.push(dir_entry);
+        } else if file_type.is_file() {
+            entries.push(serde_json::json!({
+                "path": rel_path,
+                "type": "file",
+                "name": entry.file_name().to_string_lossy(),
+            }));
+        }
+    }
+
+    Ok(entries)
+    })
 }
 
 #[prompt_router]

@@ -53,7 +53,11 @@ Implemented (Phase 1-3):
 | `create_note` | ノート新規作成 + TagPipeline | `zk new --print-path` + `tokio::fs` |
 | `update_note` | 既存ノートの内容更新 | `tokio::fs` + frontmatter 保持オプション |
 | `delete_note` | ノート削除 (confirm必須 + バックリンク警告) | `tokio::fs::remove_file` + backlink check |
+| `update_frontmatter` | フロントマターのアトミック編集 (set/delete/add_tags/remove_tags) | frontmatter パース + TagPipeline + 書き戻し |
+| `move_note` | ノート移動・リネーム + バックリンク警告 | `tokio::fs::rename` + backlink check |
 | `append_note` | ノート追記 | `tokio::fs::OpenOptions (append)` |
+| `batch_read_notes` | 複数ノートの一括読み取り | 並列 `tokio::fs` + frontmatter パース |
+| `list_directories` | ディレクトリ構造の閲覧 | `tokio::fs::read_dir` 再帰 |
 | `notebook_health` | ヘルスチェック (stubs/orphans/tagless) | `zk list` + Rust フィルタ |
 | `tag_stats` | タグ統計 + 共起分析 | `zk tag list` + 全ノート分析 |
 | `find_related_context` | キーワード関連検索 | `zk list --match` + スコアリング |
