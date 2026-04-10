@@ -11,7 +11,7 @@ Rust で実装し、stdio トランスポートで動作する。
 Claude が以下を自然にできるようにする：
 
 1. **検索・参照** — 全文検索、タグ検索、日付範囲フィルタ、バックリンク表示
-2. **作成・追記** — 新規ノート作成（タグ正規化付き）、既存ノートへの追記
+2. **作成・編集・削除** — 新規ノート作成（タグ正規化付き）、既存ノートの更新・追記・削除
 3. **タグブラウジング** — タグ一覧、タグ統計、共起分析
 4. **コンテキスト注入** — プロジェクトに応じた関連ナレッジの自動提示
 5. **会話→ナレッジ変換** — Claude との対話内容をノートとして蓄積
@@ -149,6 +149,38 @@ toml = "0.8"
 入力: period? ("today", "last 3 days", "this week"), limit?
 実装: zk list --created-after "{period}" --sort created- --limit {limit}
 ```
+
+#### 7. `update_note` — 既存ノートの内容更新
+
+```
+入力: path, content, preserve_frontmatter? (default: true)
+実装:
+  preserve_frontmatter=true の場合:
+    既存ファイルを読み取り → frontmatter パース → frontmatter を保持して本文のみ差し替え
+  preserve_frontmatter=false の場合:
+    ファイル全体を content で上書き
+出力: { path, bytes_written }
+```
+
+フロントマターを保持しつつ本文を更新する。CRUD の Update 操作。
+
+#### 8. `delete_note` — ノート削除
+
+```
+入力: path, confirm (必須、true を要求)
+実装:
+  1. validate_note_path でパス検証
+  2. get_backlinks で被リンク確認
+  3. confirm=true の場合のみ tokio::fs::remove_file で削除
+出力: {
+    path,
+    deleted: true,
+    had_backlinks: bool,
+    backlink_sources: [{ path, title }]  // 削除前に参照していたノートの情報
+  }
+```
+
+安全弁として `confirm: true` を必須とし、バックリンクがある場合は警告情報も返す。
 
 ### Analysis Tools (Phase 3)
 
@@ -530,6 +562,8 @@ zk-mcp/
 - [ ] **Tools**:
   - [ ] `create_note` (タグパイプライン統合)
   - [ ] `append_note`
+  - [ ] `update_note` (フロントマター保持オプション付き)
+  - [ ] `delete_note` (バックリンク警告 + confirm 必須)
   - [ ] `list_notes` (条件付き一覧)
   - [ ] `get_recent_notes`
   - [ ] `read_note` にバックリンク追加
