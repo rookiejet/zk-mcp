@@ -242,6 +242,97 @@ MCP Prompt の内部でも活用でき、ラウンドトリップ削減に寄与
 
 ノートブックのフォルダ構造を把握するためのツール。
 
+### Smart Tools (Phase 6)
+
+#### 14. `note_templates` — テンプレートシステム
+
+```
+入力: template_type ("journal", "decision-record", "til", "meeting", "bug-report")
+実装: 静的テンプレート文字列を match で返す
+出力: { template_type, content }
+```
+
+ノートの種類に応じた構造化テンプレートを返す。スキルや Prompt から利用。
+
+#### 15. `extract_todos` — TODO 横断抽出
+
+```
+入力: path? (検索範囲), include_done? (default: false), limit? (default: 50)
+実装:
+  list_notes で全ノート取得 → 各ファイルを読み取り
+  正規表現で TODO パターンを抽出:
+    - [ ] (未完了), - [x] (完了), TODO:, FIXME:, HACK:
+出力: { total, items: [{ path, title, line, text, done }] }
+```
+
+ノートブック横断で未完了タスクを一覧化。
+
+#### 16. `suggest_links` — リンク候補提案
+
+```
+入力: path, limit? (default: 5)
+実装:
+  1. 対象ノートを読み取り → タイトル + タグ + 本文からキーワード抽出
+  2. キーワードで search_notes を実行
+  3. 自分自身と既存リンク (outgoing) を除外
+  4. スコアリング (キーワード一致数 + 共有タグ数)
+出力: { path, suggestions: [{ path, title, relevance_score, shared_tags }] }
+```
+
+Zettelkasten の「つなげる」哲学に直結。
+
+#### 17. `find_duplicates` — 重複・類似ノート検出
+
+```
+入力: path? (特定ノート or 全体), threshold? (default: 0.7), limit? (default: 10)
+実装:
+  特定ノート指定時:
+    タイトル + タグでキーワード検索 → Jaro-Winkler 類似度 + 共有タグ率でスコアリング
+  全体スキャン時:
+    全ノートのタイトルでペアワイズ Jaro-Winkler 比較
+出力: { pairs: [{ note_a: {path, title}, note_b: {path, title}, similarity, shared_tags }] }
+```
+
+同じ知見の二重記録を防ぐ。smart_create_note の内部でも使用。
+
+#### 18. `notebook_timeline` — 時系列アクティビティ
+
+```
+入力: period? (default: "this week"), group_by? ("day" | "tag", default: "day")
+実装:
+  list_notes で期間内のノートを取得
+  group_by=day: created の日付部分でグルーピング
+  group_by=tag: タグごとにグルーピング
+出力: {
+    period, total_notes,
+    groups: [{ key, count, notes: [...], top_tags: [...] }]
+  }
+```
+
+ナレッジの成長トレンドを可視化。
+
+#### 19. `smart_create_note` — スマートノート作成
+
+```
+入力: title, content, group?, tags?, template_type?,
+      auto_tag? (default: true), find_related? (default: true), check_duplicates? (default: true)
+実装:
+  1. check_duplicates → タイトルで重複チェック (find_duplicates 相当)
+  2. auto_tag → 本文 + タイトルから既存タグとマッチングして候補提案
+  3. tags → TagPipeline で正規化
+  4. zk new + frontmatter + content でノート作成
+  5. find_related → 関連ノート + リンク候補を検索
+出力: {
+    created_path,
+    tags: { accepted, needs_review, new_tags, suggested_tags, transformations },
+    duplicates: [{ path, title, similarity }],
+    related_notes: [{ path, title, relevance_score }],
+    suggested_links: [{ path, title }]
+  }
+```
+
+タグ自動提案・重複チェック・リンク候補提示を一気通貫で実行。
+
 ### Analysis Tools (Phase 3)
 
 #### 8. `get_backlinks` — バックリンク・関連ノート
@@ -358,6 +449,8 @@ zk://recent/today          → 今日のジャーナルエントリ
 zk://note/{path}           → 特定ノートの内容
 zk://health                → ノートブックヘルスサマリー
 zk://stats                 → タグ統計サマリー
+zk://todos                 → 未完了 TODO 一覧 (上位20件)
+zk://timeline              → 今週のアクティビティサマリー
 ```
 
 ---
