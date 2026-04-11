@@ -2484,28 +2484,33 @@ impl ZkMcpServer {
 
     #[prompt(
         name = "note_from_conversation",
-        description = "Structure the current conversation into a zk note"
+        description = "Extract reusable knowledge from the conversation into atomic zettelkasten notes (1 concept per note)"
     )]
     pub async fn note_from_conversation(&self) -> Result<GetPromptResult, rmcp::ErrorData> {
         Ok(GetPromptResult::new(vec![PromptMessage::new_text(
             PromptMessageRole::User,
-            "Please structure the key insights from our conversation into a zk note.\n\n\
+            "Extract reusable knowledge from our conversation into zettelkasten notes.\n\n\
+             Principle: **1 concept = 1 note** (atomic notes). Do NOT create journal/work-log entries — \
+             those belong in the journal group via the /zk-journal workflow.\n\n\
              Steps:\n\
-             1. Extract from the conversation:\n\
-                - **Decisions** made\n\
-                - **Learnings** (new knowledge, solutions found)\n\
-                - **Open Questions** remaining\n\
-                - **References** (URLs, library names, etc.)\n\
-             2. Determine appropriate tags based on the topics discussed\n\
-             3. Use `create_note` with:\n\
-                - A descriptive title summarizing the main topic\n\
-                - Structured markdown content with the sections above\n\
-                - Tags (the tag pipeline will normalize them)\n\
-             4. After creation, use `search_notes` to find related existing notes\n\
-             5. Suggest links to related notes that could be added\n\n\
-             Note: If create_note returns `needs_review` tags, ask me to confirm before proceeding.",
+             1. Identify reusable knowledge from the conversation:\n\
+                - **Techniques** or patterns that can be applied elsewhere\n\
+                - **Solutions** to problems worth remembering\n\
+                - **Concepts** or mental models discovered\n\
+                - Skip ephemeral details (task progress, debugging steps, etc.)\n\
+             2. For each knowledge item, use `smart_create_note` with:\n\
+                - A clear, specific title (e.g., \"Rust recursive async requires Box::pin\")\n\
+                - Structured content: Overview → Details → Context → References\n\
+                - `auto_tag: true` (let the system suggest tags)\n\
+                - `find_related: true` (discover connected notes)\n\
+                - `check_duplicates: true` (avoid redundant notes)\n\
+             3. Review the results:\n\
+                - If `duplicates` are found, consider updating the existing note instead\n\
+                - If `suggested_tags` are returned, ask me if any should be added\n\
+                - If `suggested_links` are returned, mention them as potential connections\n\n\
+             Note: If smart_create_note returns `needs_review` tags, ask me to confirm before proceeding.",
         )])
-        .with_description("Convert conversation insights into a knowledge note"))
+        .with_description("Extract reusable knowledge into atomic zettelkasten notes"))
     }
 
     #[prompt(
