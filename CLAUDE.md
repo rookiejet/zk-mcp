@@ -58,6 +58,12 @@ Implemented (Phase 1-3):
 | `append_note` | ノート追記 | `tokio::fs::OpenOptions (append)` |
 | `batch_read_notes` | 複数ノートの一括読み取り | 並列 `tokio::fs` + frontmatter パース |
 | `list_directories` | ディレクトリ構造の閲覧 | `tokio::fs::read_dir` 再帰 |
+| `note_templates` | ノートテンプレート取得 (journal/til/meeting等) | 静的テンプレート |
+| `extract_todos` | TODO横断抽出 (チェックボックス/TODO:/FIXME:) | 全ノートスキャン + 正規表現 |
+| `suggest_links` | リンク候補提案 (共有キーワード/タグ) | FTS + スコアリング |
+| `find_duplicates` | 重複・類似ノート検出 | Jaro-Winkler + 共有タグ率 |
+| `notebook_timeline` | 時系列アクティビティ (日別/タグ別) | `zk list` + グルーピング |
+| `smart_create_note` | スマートノート作成 (自動タグ/重複チェック/関連検索) | 複合ツール統合 |
 | `notebook_health` | ヘルスチェック (stubs/orphans/tagless) | `zk list` + Rust フィルタ |
 | `tag_stats` | タグ統計 + 共起分析 | `zk tag list` + 全ノート分析 |
 | `find_related_context` | キーワード関連検索 | `zk list --match` + スコアリング |
@@ -83,6 +89,8 @@ Implemented (Phase 4):
 | `zk://recent/today` | 静的 | 今日のジャーナルエントリ |
 | `zk://health` | 静的 | ノートブックヘルスサマリー |
 | `zk://stats` | 静的 | タグ統計サマリー |
+| `zk://todos` | 静的 | 未完了 TODO 一覧 |
+| `zk://timeline` | 静的 | 今週のアクティビティ (日別) |
 | `zk://tags/{tag_name}` | テンプレート | 特定タグのノート一覧 |
 | `zk://note/{path}` | テンプレート | 特定ノートの内容 |
 

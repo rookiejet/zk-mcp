@@ -172,6 +172,66 @@ pub struct ListDirectoriesParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct NoteTemplatesParams {
+    /// Template type: "journal", "decision-record", "til", "meeting", "bug-report".
+    pub template_type: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ExtractTodosParams {
+    /// Path filter relative to notebook root (default: scan all notes).
+    pub path: Option<String>,
+    /// Include completed items (- [x]) in results (default: false).
+    pub include_done: Option<bool>,
+    /// Maximum number of TODO items to return (default: 50).
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SuggestLinksParams {
+    /// Path to the note to suggest links for.
+    pub path: String,
+    /// Maximum number of link suggestions (default: 5).
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FindDuplicatesParams {
+    /// Path to check for duplicates. If omitted, scans all notes for duplicate pairs.
+    pub path: Option<String>,
+    /// Similarity threshold (0.0-1.0, default: 0.7).
+    pub threshold: Option<f64>,
+    /// Maximum number of duplicate pairs to return (default: 10).
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NotebookTimelineParams {
+    /// Time period: "this week", "this month", or a date string (default: "this week").
+    pub period: Option<String>,
+    /// Group by "day" or "tag" (default: "day").
+    pub group_by: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SmartCreateNoteParams {
+    /// Title for the new note.
+    pub title: String,
+    /// Markdown content for the note body.
+    pub content: String,
+    /// Note group (e.g., "journal").
+    pub group: Option<String>,
+    /// Tags to apply (processed through the tag pipeline).
+    pub tags: Option<Vec<String>>,
+    /// Auto-suggest tags based on content (default: true).
+    pub auto_tag: Option<bool>,
+    /// Find related notes after creation (default: true).
+    pub find_related: Option<bool>,
+    /// Check for duplicate notes before creation (default: true).
+    pub check_duplicates: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct NotebookHealthParams {
     /// Which checks to run. Options: "stubs", "orphans", "tagless". Default: all.
     pub checks: Option<Vec<String>>,
@@ -450,6 +510,97 @@ impl ZkMcpServer {
             serde_json::Value::String(parsed.content),
         );
         serde_json::to_string_pretty(&serde_json::Value::Object(response))
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))
+    }
+
+    async fn read_resource_todos(&self) -> Result<String, rmcp::ErrorData> {
+        let opts = ListOptions {
+            limit: Some(self.config.health.max_notes_scan),
+            sort: Some("created-".to_string()),
+            ..Default::default()
+        };
+        let notes = self
+            .zk_runner
+            .list_notes(&opts)
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+
+        let mut items = Vec::new();
+        for note in &notes {
+            if items.len() >= 20 {
+                break;
+            }
+            let abs_path = self.zk_runner.notebook_dir().join(&note.path);
+            let content = match tokio::fs::read_to_string(&abs_path).await {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            for (line_num, line) in content.lines().enumerate() {
+                if items.len() >= 20 {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.starts_with("- [ ] ")
+                    || trimmed.contains("TODO:")
+                    || trimmed.contains("FIXME:")
+                {
+                    items.push(serde_json::json!({
+                        "path": note.path,
+                        "title": note.title,
+                        "line": line_num + 1,
+                        "text": trimmed,
+                    }));
+                }
+            }
+        }
+        let response = serde_json::json!({ "total": items.len(), "items": items });
+        serde_json::to_string_pretty(&response)
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))
+    }
+
+    async fn read_resource_timeline(&self) -> Result<String, rmcp::ErrorData> {
+        let opts = ListOptions {
+            created_after: Some("7 days ago".to_string()),
+            sort: Some("created-".to_string()),
+            limit: Some(self.config.health.max_notes_scan),
+            ..Default::default()
+        };
+        let notes = self
+            .zk_runner
+            .list_notes(&opts)
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+
+        let mut day_map: std::collections::BTreeMap<String, Vec<&crate::zk_runner::ZkNote>> =
+            std::collections::BTreeMap::new();
+        for note in &notes {
+            let day = note.created.get(..10).unwrap_or(&note.created).to_string();
+            day_map.entry(day).or_default().push(note);
+        }
+
+        let groups: Vec<serde_json::Value> = day_map
+            .into_iter()
+            .rev()
+            .map(|(day, day_notes)| {
+                let summaries: Vec<serde_json::Value> = day_notes
+                    .iter()
+                    .take(5)
+                    .map(|n| serde_json::json!({"path": n.path, "title": n.title}))
+                    .collect();
+                serde_json::json!({
+                    "key": day,
+                    "count": day_notes.len(),
+                    "notes": summaries,
+                })
+            })
+            .collect();
+
+        let response = serde_json::json!({
+            "period": "this week",
+            "total_notes": notes.len(),
+            "groups": groups,
+        });
+        serde_json::to_string_pretty(&response)
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))
     }
 }
@@ -1440,6 +1591,752 @@ impl ZkMcpServer {
         let entries = list_dir_recursive(&canonical, &notebook_canonical, depth).await?;
         serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())
     }
+
+    #[tool(
+        name = "note_templates",
+        description = "Get a structured markdown template for a specific note type. Available types: journal, decision-record, til, meeting, bug-report."
+    )]
+    pub async fn note_templates(
+        &self,
+        params: Parameters<NoteTemplatesParams>,
+    ) -> Result<String, String> {
+        let params = params.0;
+        let content = match params.template_type.as_str() {
+            "journal" => "## 作業内容\n\n- \n\n## 得られた知見\n\n- \n\n## 未完了事項\n\n- ",
+            "decision-record" => "## 背景\n\n\n\n## 選択肢\n\n1. \n2. \n\n## 決定\n\n\n\n## 理由\n\n",
+            "til" => "## 学んだこと\n\n\n\n## コンテキスト\n\n\n\n## 参考\n\n- ",
+            "meeting" => "## 参加者\n\n- \n\n## アジェンダ\n\n1. \n\n## 決定事項\n\n- \n\n## アクションアイテム\n\n- [ ] ",
+            "bug-report" => "## 症状\n\n\n\n## 再現手順\n\n1. \n\n## 原因\n\n\n\n## 対応\n\n",
+            other => {
+                return Err(format!(
+                    "Unknown template type: {}. Available: journal, decision-record, til, meeting, bug-report",
+                    other
+                ));
+            }
+        };
+
+        let response = serde_json::json!({
+            "template_type": params.template_type,
+            "content": content,
+        });
+        serde_json::to_string_pretty(&response).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "extract_todos",
+        description = "Extract TODO items across the notebook. Finds unchecked checkboxes (- [ ]), TODO:, FIXME:, and HACK: markers. Returns items with source note path and line content."
+    )]
+    pub async fn extract_todos(
+        &self,
+        params: Parameters<ExtractTodosParams>,
+    ) -> Result<String, String> {
+        let params = params.0;
+        let include_done = params.include_done.unwrap_or(false);
+        let limit = params.limit.unwrap_or(50);
+
+        let opts = ListOptions {
+            path: params.path,
+            limit: Some(self.config.health.max_notes_scan),
+            sort: Some("created-".to_string()),
+            ..Default::default()
+        };
+        let notes = self
+            .zk_runner
+            .list_notes(&opts)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mut items = Vec::new();
+        for note in &notes {
+            if items.len() >= limit {
+                break;
+            }
+            let abs_path = self.zk_runner.notebook_dir().join(&note.path);
+            let content = match tokio::fs::read_to_string(&abs_path).await {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+
+            for (line_num, line) in content.lines().enumerate() {
+                if items.len() >= limit {
+                    break;
+                }
+                let trimmed = line.trim();
+                let (is_todo, done) = if trimmed.starts_with("- [ ] ") {
+                    (true, false)
+                } else if trimmed.starts_with("- [x] ") || trimmed.starts_with("- [X] ") {
+                    (true, true)
+                } else if trimmed.contains("TODO:") || trimmed.contains("FIXME:") || trimmed.contains("HACK:") {
+                    (true, false)
+                } else {
+                    (false, false)
+                };
+
+                if is_todo && (include_done || !done) {
+                    items.push(serde_json::json!({
+                        "path": note.path,
+                        "title": note.title,
+                        "line": line_num + 1,
+                        "text": trimmed,
+                        "done": done,
+                    }));
+                }
+            }
+        }
+
+        let response = serde_json::json!({
+            "total": items.len(),
+            "items": items,
+        });
+        serde_json::to_string_pretty(&response).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "suggest_links",
+        description = "Suggest notes that could be linked from the given note, based on shared keywords and tags. Excludes already-linked notes."
+    )]
+    pub async fn suggest_links(
+        &self,
+        params: Parameters<SuggestLinksParams>,
+    ) -> Result<String, String> {
+        let params = params.0;
+        let limit = params.limit.unwrap_or(5);
+        let canonical = self.validate_note_path(&params.path)?;
+
+        // Read the note content
+        let raw = tokio::fs::read_to_string(&canonical)
+            .await
+            .map_err(|e| format!("Failed to read note: {}", e))?;
+        let parsed = frontmatter::parse_note(&raw);
+
+        // Extract keywords from title + tags + content
+        let title = parsed
+            .frontmatter
+            .as_ref()
+            .and_then(|f| f.title.clone())
+            .unwrap_or_default();
+        let tags = parsed
+            .frontmatter
+            .as_ref()
+            .and_then(|f| f.tags.clone())
+            .unwrap_or_default();
+
+        let mut keywords: Vec<String> = Vec::new();
+        keywords.extend(extract_keywords_from_text(&title, 5));
+        keywords.extend(tags.clone());
+        keywords.extend(extract_keywords_from_text(&parsed.content, 5));
+        keywords.sort();
+        keywords.dedup();
+
+        if keywords.is_empty() {
+            let response = serde_json::json!({
+                "path": params.path,
+                "suggestions": [],
+            });
+            return serde_json::to_string_pretty(&response).map_err(|e| e.to_string());
+        }
+
+        // Search for related notes
+        let query = keywords.iter().take(10).cloned().collect::<Vec<_>>().join(" OR ");
+        let opts = crate::zk_runner::SearchOptions {
+            limit: Some(limit * 3),
+            sort: Some("created-".to_string()),
+            ..Default::default()
+        };
+        let candidates = self
+            .zk_runner
+            .search_notes(&query, &opts)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        // Get existing outgoing links to exclude
+        let outgoing: Vec<String> = self
+            .zk_runner
+            .get_linked_by(&params.path, None)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|n| n.path)
+            .collect();
+
+        // Score and filter
+        let keywords_lower: Vec<String> = keywords.iter().map(|k| k.to_lowercase()).collect();
+        let mut scored: Vec<serde_json::Value> = candidates
+            .into_iter()
+            .filter(|n| n.path != params.path && !outgoing.contains(&n.path))
+            .map(|note| {
+                let text = format!("{} {}", note.title, note.tags.join(" ")).to_lowercase();
+                let score: usize = keywords_lower
+                    .iter()
+                    .filter(|k| text.contains(k.as_str()))
+                    .count();
+                let shared: Vec<String> = tags
+                    .iter()
+                    .filter(|t| note.tags.contains(t))
+                    .cloned()
+                    .collect();
+                serde_json::json!({
+                    "path": note.path,
+                    "title": note.title,
+                    "relevance_score": score + shared.len(),
+                    "shared_tags": shared,
+                })
+            })
+            .collect();
+
+        scored.sort_by(|a, b| {
+            b["relevance_score"]
+                .as_u64()
+                .cmp(&a["relevance_score"].as_u64())
+        });
+        scored.truncate(limit);
+
+        let response = serde_json::json!({
+            "path": params.path,
+            "suggestions": scored,
+        });
+        serde_json::to_string_pretty(&response).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "find_duplicates",
+        description = "Find duplicate or similar notes based on title similarity (Jaro-Winkler) and shared tags. Specify a path to find duplicates of a specific note, or omit to scan the entire notebook."
+    )]
+    pub async fn find_duplicates(
+        &self,
+        params: Parameters<FindDuplicatesParams>,
+    ) -> Result<String, String> {
+        let params = params.0;
+        let threshold = params.threshold.unwrap_or(0.7);
+        let limit = params.limit.unwrap_or(10);
+
+        if let Some(ref path) = params.path {
+            // Find duplicates for a specific note
+            let canonical = self.validate_note_path(path)?;
+            let raw = tokio::fs::read_to_string(&canonical)
+                .await
+                .map_err(|e| format!("Failed to read note: {}", e))?;
+            let parsed = frontmatter::parse_note(&raw);
+            let title = parsed
+                .frontmatter
+                .as_ref()
+                .and_then(|f| f.title.clone())
+                .unwrap_or_default();
+            let tags = parsed
+                .frontmatter
+                .as_ref()
+                .and_then(|f| f.tags.clone())
+                .unwrap_or_default();
+
+            // Search by title keywords
+            let keywords = extract_keywords_from_text(&title, 5);
+            if keywords.is_empty() {
+                let response = serde_json::json!({ "pairs": [] });
+                return serde_json::to_string_pretty(&response).map_err(|e| e.to_string());
+            }
+
+            let query = keywords.join(" OR ");
+            let opts = crate::zk_runner::SearchOptions {
+                limit: Some(limit * 3),
+                ..Default::default()
+            };
+            let candidates = self
+                .zk_runner
+                .search_notes(&query, &opts)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let mut pairs: Vec<serde_json::Value> = candidates
+                .into_iter()
+                .filter(|n| n.path != *path)
+                .filter_map(|note| {
+                    let sim = strsim::jaro_winkler(&title.to_lowercase(), &note.title.to_lowercase());
+                    if sim >= threshold {
+                        let shared: Vec<String> = tags
+                            .iter()
+                            .filter(|t| note.tags.contains(t))
+                            .cloned()
+                            .collect();
+                        Some(serde_json::json!({
+                            "note_a": { "path": path, "title": title },
+                            "note_b": { "path": note.path, "title": note.title },
+                            "similarity": (sim * 100.0).round() / 100.0,
+                            "shared_tags": shared,
+                        }))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            pairs.sort_by(|a, b| {
+                b["similarity"]
+                    .as_f64()
+                    .partial_cmp(&a["similarity"].as_f64())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            pairs.truncate(limit);
+
+            let response = serde_json::json!({ "pairs": pairs });
+            serde_json::to_string_pretty(&response).map_err(|e| e.to_string())
+        } else {
+            // Full scan: pairwise title comparison
+            let opts = ListOptions {
+                limit: Some(self.config.health.max_notes_scan),
+                ..Default::default()
+            };
+            let notes = self
+                .zk_runner
+                .list_notes(&opts)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let mut pairs: Vec<serde_json::Value> = Vec::new();
+            for i in 0..notes.len() {
+                if pairs.len() >= limit {
+                    break;
+                }
+                for j in (i + 1)..notes.len() {
+                    if pairs.len() >= limit {
+                        break;
+                    }
+                    let sim = strsim::jaro_winkler(
+                        &notes[i].title.to_lowercase(),
+                        &notes[j].title.to_lowercase(),
+                    );
+                    if sim >= threshold {
+                        let shared: Vec<String> = notes[i]
+                            .tags
+                            .iter()
+                            .filter(|t| notes[j].tags.contains(t))
+                            .cloned()
+                            .collect();
+                        pairs.push(serde_json::json!({
+                            "note_a": { "path": notes[i].path, "title": notes[i].title },
+                            "note_b": { "path": notes[j].path, "title": notes[j].title },
+                            "similarity": (sim * 100.0).round() / 100.0,
+                            "shared_tags": shared,
+                        }));
+                    }
+                }
+            }
+            pairs.sort_by(|a, b| {
+                b["similarity"]
+                    .as_f64()
+                    .partial_cmp(&a["similarity"].as_f64())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+
+            let response = serde_json::json!({ "pairs": pairs });
+            serde_json::to_string_pretty(&response).map_err(|e| e.to_string())
+        }
+    }
+
+    #[tool(
+        name = "notebook_timeline",
+        description = "Get a timeline view of notebook activity grouped by day or tag. Shows note counts, top tags, and note summaries per group."
+    )]
+    pub async fn notebook_timeline(
+        &self,
+        params: Parameters<NotebookTimelineParams>,
+    ) -> Result<String, String> {
+        let params = params.0;
+        let group_by = params.group_by.as_deref().unwrap_or("day");
+        let created_after = match params.period.as_deref() {
+            Some("today") => "today".to_string(),
+            Some("this week") | None => "7 days ago".to_string(),
+            Some("this month") => "1 month ago".to_string(),
+            Some(other) => other.to_string(),
+        };
+
+        let opts = ListOptions {
+            created_after: Some(created_after),
+            sort: Some("created-".to_string()),
+            limit: Some(self.config.health.max_notes_scan),
+            ..Default::default()
+        };
+        let notes = self
+            .zk_runner
+            .list_notes(&opts)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let total_notes = notes.len();
+        let groups = if group_by == "tag" {
+            // Group by tag
+            let mut tag_map: std::collections::HashMap<String, Vec<&crate::zk_runner::ZkNote>> =
+                std::collections::HashMap::new();
+            for note in &notes {
+                if note.tags.is_empty() {
+                    tag_map.entry("(untagged)".to_string()).or_default().push(note);
+                } else {
+                    for tag in &note.tags {
+                        tag_map.entry(tag.clone()).or_default().push(note);
+                    }
+                }
+            }
+            let mut groups: Vec<(String, Vec<&crate::zk_runner::ZkNote>)> =
+                tag_map.into_iter().collect();
+            groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+
+            groups
+                .into_iter()
+                .map(|(tag, notes)| {
+                    let note_summaries: Vec<serde_json::Value> = notes
+                        .iter()
+                        .take(5)
+                        .map(|n| serde_json::json!({"path": n.path, "title": n.title}))
+                        .collect();
+                    serde_json::json!({
+                        "key": tag,
+                        "count": notes.len(),
+                        "notes": note_summaries,
+                    })
+                })
+                .collect::<Vec<_>>()
+        } else {
+            // Group by day
+            let mut day_map: std::collections::BTreeMap<String, Vec<&crate::zk_runner::ZkNote>> =
+                std::collections::BTreeMap::new();
+            for note in &notes {
+                let day = note.created.get(..10).unwrap_or(&note.created).to_string();
+                day_map.entry(day).or_default().push(note);
+            }
+
+            day_map
+                .into_iter()
+                .rev()
+                .map(|(day, notes)| {
+                    let mut tag_counts: std::collections::HashMap<&str, usize> =
+                        std::collections::HashMap::new();
+                    for note in &notes {
+                        for tag in &note.tags {
+                            *tag_counts.entry(tag.as_str()).or_insert(0) += 1;
+                        }
+                    }
+                    let mut top_tags: Vec<(&str, usize)> = tag_counts.into_iter().collect();
+                    top_tags.sort_by(|a, b| b.1.cmp(&a.1));
+                    let top_tags: Vec<&str> = top_tags.iter().take(3).map(|(t, _)| *t).collect();
+
+                    let note_summaries: Vec<serde_json::Value> = notes
+                        .iter()
+                        .take(5)
+                        .map(|n| serde_json::json!({"path": n.path, "title": n.title}))
+                        .collect();
+                    serde_json::json!({
+                        "key": day,
+                        "count": notes.len(),
+                        "notes": note_summaries,
+                        "top_tags": top_tags,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let response = serde_json::json!({
+            "period": params.period.as_deref().unwrap_or("this week"),
+            "total_notes": total_notes,
+            "groups": groups,
+        });
+        serde_json::to_string_pretty(&response).map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        name = "smart_create_note",
+        description = "Create a note with automatic tag suggestions, duplicate detection, and related note discovery. A smarter version of create_note that provides rich feedback."
+    )]
+    pub async fn smart_create_note(
+        &self,
+        params: Parameters<SmartCreateNoteParams>,
+    ) -> Result<String, String> {
+        let params = params.0;
+        let auto_tag = params.auto_tag.unwrap_or(true);
+        let find_related = params.find_related.unwrap_or(true);
+        let check_duplicates = params.check_duplicates.unwrap_or(true);
+
+        // Step 1: Check for duplicates
+        let duplicates = if check_duplicates {
+            let keywords = extract_keywords_from_text(&params.title, 5);
+            if !keywords.is_empty() {
+                let query = keywords.join(" OR ");
+                let opts = crate::zk_runner::SearchOptions {
+                    limit: Some(10),
+                    ..Default::default()
+                };
+                let candidates = self
+                    .zk_runner
+                    .search_notes(&query, &opts)
+                    .await
+                    .unwrap_or_default();
+                candidates
+                    .into_iter()
+                    .filter_map(|note| {
+                        let sim = strsim::jaro_winkler(
+                            &params.title.to_lowercase(),
+                            &note.title.to_lowercase(),
+                        );
+                        if sim >= 0.7 {
+                            Some(serde_json::json!({
+                                "path": note.path,
+                                "title": note.title,
+                                "similarity": (sim * 100.0).round() / 100.0,
+                            }))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                vec![]
+            }
+        } else {
+            vec![]
+        };
+
+        // Step 2: Auto-tag suggestions
+        let suggested_tags = if auto_tag {
+            let existing_tags = self
+                .zk_runner
+                .list_tags(None)
+                .await
+                .unwrap_or_default();
+            let text = format!("{} {}", params.title, params.content).to_lowercase();
+            let mut suggestions: Vec<(String, f64)> = existing_tags
+                .iter()
+                .filter_map(|tag| {
+                    let score = score_tag_relevance(&text, &tag.name);
+                    if score > 0.0 {
+                        Some((tag.name.clone(), score))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            suggestions.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            suggestions
+                .into_iter()
+                .take(5)
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+        } else {
+            vec![]
+        };
+
+        // Step 3: Process explicit tags through pipeline
+        let tag_result = if let Some(ref input_tags) = params.tags {
+            let existing_tags = self
+                .zk_runner
+                .list_tags(None)
+                .await
+                .map_err(|e| e.to_string())?;
+            let existing: Vec<(String, u32)> = existing_tags
+                .into_iter()
+                .map(|t| (t.name, t.note_count))
+                .collect();
+            let pipeline = TagPipeline::new(&self.config.tags, existing);
+            Some(pipeline.process(input_tags))
+        } else {
+            None
+        };
+
+        // Step 4: Create the note
+        let created_path = self
+            .zk_runner
+            .create_note(&params.title, params.group.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let abs_path = self.zk_runner.notebook_dir().join(&created_path);
+        let raw = tokio::fs::read_to_string(&abs_path)
+            .await
+            .map_err(|e| format!("Failed to read created note: {}", e))?;
+        let parsed_fm = frontmatter::parse_note(&raw);
+        let mut fm = parsed_fm.frontmatter.unwrap_or_default();
+
+        // Merge tags
+        if let Some(ref result) = tag_result {
+            let mut tags = fm.tags.unwrap_or_default();
+            tags.extend(result.accepted.clone());
+            tags.extend(result.new_tags.clone());
+            tags.dedup();
+            fm.tags = Some(tags);
+        }
+
+        // Rebuild frontmatter + content
+        let mut fm_map = serde_yaml::Mapping::new();
+        if let Some(title) = &fm.title {
+            fm_map.insert(
+                serde_yaml::Value::String("title".to_string()),
+                serde_yaml::Value::String(title.clone()),
+            );
+        }
+        if let Some(created) = &fm.created {
+            fm_map.insert(
+                serde_yaml::Value::String("created".to_string()),
+                serde_yaml::Value::String(created.clone()),
+            );
+        }
+        if let Some(tags) = &fm.tags
+            && !tags.is_empty()
+        {
+            let tag_seq: Vec<serde_yaml::Value> = tags
+                .iter()
+                .map(|t| serde_yaml::Value::String(t.clone()))
+                .collect();
+            fm_map.insert(
+                serde_yaml::Value::String("tags".to_string()),
+                serde_yaml::Value::Sequence(tag_seq),
+            );
+        }
+        for (key, value) in &fm.extra {
+            fm_map.insert(serde_yaml::Value::String(key.clone()), value.clone());
+        }
+
+        let yaml_str = serde_yaml::to_string(&fm_map)
+            .map_err(|e| format!("Failed to serialize frontmatter: {}", e))?;
+        let mut output = format!("---\n{}---\n", yaml_str);
+        if !params.content.is_empty() {
+            output.push('\n');
+            output.push_str(&params.content);
+            if !params.content.ends_with('\n') {
+                output.push('\n');
+            }
+        }
+
+        tokio::fs::write(&abs_path, &output)
+            .await
+            .map_err(|e| format!("Failed to write note content: {}", e))?;
+
+        // Step 5: Find related notes
+        let (related_notes, suggested_links) = if find_related {
+            let keywords = extract_keywords_from_text(&params.title, 5);
+            let content_kw = extract_keywords_from_text(&params.content, 5);
+            let mut all_kw = keywords;
+            all_kw.extend(content_kw);
+            all_kw.sort();
+            all_kw.dedup();
+
+            if !all_kw.is_empty() {
+                let query = all_kw.iter().take(10).cloned().collect::<Vec<_>>().join(" OR ");
+                let opts = crate::zk_runner::SearchOptions {
+                    limit: Some(10),
+                    sort: Some("created-".to_string()),
+                    ..Default::default()
+                };
+                let notes = self
+                    .zk_runner
+                    .search_notes(&query, &opts)
+                    .await
+                    .unwrap_or_default();
+
+                let kw_lower: Vec<String> = all_kw.iter().map(|k| k.to_lowercase()).collect();
+                let mut related: Vec<serde_json::Value> = notes
+                    .into_iter()
+                    .filter(|n| n.path != created_path)
+                    .map(|note| {
+                        let text = format!("{} {}", note.title, note.tags.join(" ")).to_lowercase();
+                        let score: usize = kw_lower
+                            .iter()
+                            .filter(|k| text.contains(k.as_str()))
+                            .count();
+                        serde_json::json!({
+                            "path": note.path,
+                            "title": note.title,
+                            "relevance_score": score,
+                        })
+                    })
+                    .collect();
+                related.sort_by(|a, b| {
+                    b["relevance_score"]
+                        .as_u64()
+                        .cmp(&a["relevance_score"].as_u64())
+                });
+                let links: Vec<serde_json::Value> = related
+                    .iter()
+                    .take(5)
+                    .map(|n| serde_json::json!({"path": n["path"], "title": n["title"]}))
+                    .collect();
+                (related.into_iter().take(10).collect::<Vec<_>>(), links)
+            } else {
+                (vec![], vec![])
+            }
+        } else {
+            (vec![], vec![])
+        };
+
+        // Build response
+        let mut response = serde_json::json!({
+            "created_path": created_path,
+            "duplicates": duplicates,
+            "related_notes": related_notes,
+            "suggested_links": suggested_links,
+        });
+        if let Some(result) = tag_result {
+            response["tags"] = serde_json::to_value(&result).unwrap_or_default();
+            response["tags"]["suggested_tags"] = serde_json::to_value(&suggested_tags).unwrap_or_default();
+        } else {
+            response["tags"] = serde_json::json!({
+                "suggested_tags": suggested_tags,
+            });
+        }
+
+        serde_json::to_string_pretty(&response).map_err(|e| e.to_string())
+    }
+}
+
+/// Extract keywords from text by splitting on whitespace and filtering stop words.
+fn extract_keywords_from_text(text: &str, max: usize) -> Vec<String> {
+    let stop_words = [
+        "the", "a", "an", "is", "are", "was", "were", "be", "been", "being",
+        "have", "has", "had", "do", "does", "did", "will", "would", "could",
+        "should", "may", "might", "can", "shall", "to", "of", "in", "for",
+        "on", "with", "at", "by", "from", "as", "into", "through", "during",
+        "before", "after", "above", "below", "between", "under", "and", "but",
+        "or", "nor", "not", "so", "yet", "both", "either", "neither", "each",
+        "every", "all", "any", "few", "more", "most", "other", "some", "such",
+        "no", "only", "own", "same", "than", "too", "very", "just", "because",
+        "about", "it", "its", "this", "that", "these", "those", "my", "your",
+        "his", "her", "we", "they", "them", "their", "our", "us", "me", "him",
+        "i", "you", "he", "she", "if", "then", "else", "when", "up", "out",
+        // Japanese particles and common words
+        "の", "に", "は", "を", "が", "で", "と", "も", "や", "か",
+        "から", "まで", "より", "へ", "な", "だ", "です", "ます", "ない",
+        "する", "した", "して", "される", "された", "できる", "ある", "いる",
+        "こと", "もの", "ため", "よう", "それ", "これ", "その", "この",
+    ];
+
+    let mut word_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for word in text.split(|c: char| c.is_whitespace() || c == '/' || c == '-' || c == '_' || c == ',' || c == '.' || c == ':' || c == ';' || c == '(' || c == ')' || c == '[' || c == ']' || c == '#') {
+        let w = word.trim().to_lowercase();
+        if w.len() >= 2 && !stop_words.contains(&w.as_str()) && !w.chars().all(|c| c.is_ascii_digit()) {
+            *word_counts.entry(w).or_insert(0) += 1;
+        }
+    }
+
+    let mut sorted: Vec<(String, usize)> = word_counts.into_iter().collect();
+    sorted.sort_by(|a, b| b.1.cmp(&a.1));
+    sorted.into_iter().take(max).map(|(w, _)| w).collect()
+}
+
+/// Score how relevant a tag is to the given text (0.0 to 1.0).
+fn score_tag_relevance(text: &str, tag: &str) -> f64 {
+    let tag_lower = tag.to_lowercase();
+    // Direct substring match
+    if text.contains(&tag_lower) {
+        return 1.0;
+    }
+    // Check tag parts (e.g., "dev/rust" → check "dev" and "rust")
+    for part in tag_lower.split('/') {
+        if part.len() >= 3 && text.contains(part) {
+            return 0.8;
+        }
+    }
+    // Check hyphenated parts (e.g., "claude-code" → check "claude" and "code")
+    for part in tag_lower.split('-') {
+        if part.len() >= 4 && text.contains(part) {
+            return 0.5;
+        }
+    }
+    0.0
 }
 
 /// Convert a serde_json::Value to serde_yaml::Value.
@@ -1766,6 +2663,28 @@ impl ServerHandler for ZkMcpServer {
                 meta: None,
             }
             .no_annotation(),
+            RawResource {
+                uri: "zk://todos".into(),
+                name: "todos".into(),
+                title: Some("TODO items".into()),
+                description: Some("Uncompleted TODO items across the notebook".into()),
+                mime_type: Some("application/json".into()),
+                size: None,
+                icons: None,
+                meta: None,
+            }
+            .no_annotation(),
+            RawResource {
+                uri: "zk://timeline".into(),
+                name: "timeline".into(),
+                title: Some("Weekly timeline".into()),
+                description: Some("This week's activity grouped by day".into()),
+                mime_type: Some("application/json".into()),
+                size: None,
+                icons: None,
+                meta: None,
+            }
+            .no_annotation(),
         ];
         Ok(ListResourcesResult {
             resources,
@@ -1818,6 +2737,8 @@ impl ServerHandler for ZkMcpServer {
             "zk://recent/today" => self.read_resource_recent("today").await?,
             "zk://health" => self.read_resource_health().await?,
             "zk://stats" => self.read_resource_stats().await?,
+            "zk://todos" => self.read_resource_todos().await?,
+            "zk://timeline" => self.read_resource_timeline().await?,
             _ if uri.starts_with("zk://tags/") => {
                 let tag_name = &uri["zk://tags/".len()..];
                 if tag_name.is_empty() {
