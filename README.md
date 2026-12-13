@@ -91,6 +91,8 @@ Config file: `~/.config/zk-mcp/config.toml`
 | Section | Key | Default | Description |
 |---------|-----|---------|-------------|
 | `general` | `notebook_dir` | `~/notebook` | Path to zk notebook |
+| `general` | `allow_writes` | `true` | Offer the write tools (`--read-only`, `ZK_ALLOW_WRITES`) |
+| `general` | `allow_destructive` | follows `allow_writes` | Offer update/delete/move (`--disable-destructive`, `ZK_ALLOW_DESTRUCTIVE`) |
 | `general` | `default_limit` | `20` | Max search results |
 | `general` | `max_content_length` | `10000` | Max characters returned per note |
 | `general` | `auto_backlinks` | `true` | Auto-fetch backlinks on read |
@@ -153,6 +155,19 @@ Notes created through `create_note` pass through a three-stage tag normalization
 1. **Normalizer** — Lowercases, converts spaces/underscores to hyphens, normalizes hierarchy separators
 2. **Alias Map** — Resolves known variants (e.g., `typescript` → `ts`, `golang` → `go`), configurable in `config.toml`
 3. **Validator** — Checks against existing tags using Jaro-Winkler similarity; flags close matches for review
+
+## Permissions
+
+Every tool carries MCP annotations, and two flags scope what a launch offers:
+
+| Flag | Effect |
+|---|---|
+| `--read-only` | No write tools are offered: `create_note`, `append_note`, `update_note`, `delete_note`, `update_frontmatter`, `move_note`, `smart_create_note` are removed. |
+| `--disable-destructive` | Keeps the additive writers (`create_note`, `append_note`, `smart_create_note`) but removes the ones that overwrite or remove existing notes (`update_note`, `delete_note`, `update_frontmatter`, `move_note`). |
+
+Environment equivalents: `ZK_ALLOW_WRITES=false`, `ZK_ALLOW_DESTRUCTIVE=false`. Config equivalents: `allow_writes`, `allow_destructive` under `[general]`. Priority: CLI flag > environment > config > default (every tool offered).
+
+Read-only tools are annotated `readOnlyHint: true`; the destructive writers are annotated `destructiveHint: true`. Harnesses such as [meka](https://github.com/k4yt3x/meka) run read-only tools at a lower permission level and the rest at a higher one, so a read-only session can use this server without approval while writes still require it. See [meka](docs/meka.md) for the harness setup.
 
 ## Development
 

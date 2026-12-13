@@ -265,16 +265,40 @@ pub struct ProjectContextParams {
     pub project_keywords: String,
 }
 
+const INSTRUCTIONS: &str = "A zk notebook: search and read notes, and (unless this launch is read-only) create and edit them. Paths are relative to the notebook root. Note bodies are Markdown with YAML frontmatter; links use [[path]]. Run list_directories to see how the notebook is organized, and list_tags before creating tags.";
+
 impl ZkMcpServer {
     pub fn new(config: Config) -> Self {
+        let access = config.access();
         let config = Arc::new(config);
         let zk_runner = Arc::new(ZkRunner::new(&config));
+        let mut tool_router = Self::tool_router();
+        // The mode decides which tools exist. A tool that is not offered
+        // cannot be called, so no call-time guard is needed here; the
+        // remaining guards sit in front of the side effects below.
+        for tool in crate::access::WRITE_TOOLS {
+            if !access.allows(tool) {
+                tool_router.remove_route(tool);
+            }
+        }
         Self {
             config,
             zk_runner,
-            tool_router: Self::tool_router(),
+            tool_router,
             prompt_router: Self::prompt_router(),
         }
+    }
+
+    /// The server's access mode, from its flags, environment, and config.
+    fn access(&self) -> crate::access::Access {
+        self.config.access()
+    }
+
+    /// Refuse a write or destructive tool the mode does not offer. Checked
+    /// ahead of every side effect it protects, in case a route is ever
+    /// re-added without the mode's removal.
+    fn ensure_allowed(&self, tool: &str) -> Result<(), String> {
+        self.access().mode_conflict(tool).map_or(Ok(()), Err)
     }
 
     /// Validate a note path and return the canonical absolute path.
@@ -619,7 +643,8 @@ impl ZkMcpServer {
 impl ZkMcpServer {
     #[tool(
         name = "search_notes",
-        description = "Search notes using full-text search. Supports FTS syntax (OR, NOT). Returns matching notes with title, path, date, and snippet."
+        description = "Search notes using full-text search. Supports FTS syntax (OR, NOT). Returns matching notes with title, path, date, and snippet.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn search_notes(&self, params: Parameters<SearchParams>) -> Result<String, String> {
         let params = params.0;
@@ -642,7 +667,8 @@ impl ZkMcpServer {
 
     #[tool(
         name = "read_note",
-        description = "Read a note's content including parsed frontmatter (title, tags, metadata) and markdown body. Path is relative to notebook root."
+        description = "Read a note's content including parsed frontmatter (title, tags, metadata) and markdown body. Path is relative to notebook root.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn read_note(&self, params: Parameters<ReadNoteParams>) -> Result<String, String> {
         let params = params.0;
@@ -723,7 +749,8 @@ impl ZkMcpServer {
 
     #[tool(
         name = "list_notes",
-        description = "List notes with optional filters: path, tag, date range, orphan status. Returns title, path, date, and word count."
+        description = "List notes with optional filters: path, tag, date range, orphan status. Returns title, path, date, and word count.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn list_notes(&self, params: Parameters<ListNotesParams>) -> Result<String, String> {
         let params = params.0;
@@ -748,12 +775,18 @@ impl ZkMcpServer {
 
     #[tool(
         name = "create_note",
-        description = "Create a new note with optional content and tags. Tags are processed through the normalization pipeline (lowercase, hyphen-separated) and validated against existing tags."
+        description = "Create a new note with optional content and tags. Tags are processed through the normalization pipeline (lowercase, hyphen-separated) and validated against existing tags. Adds a new file; it never modifies an existing note.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     pub async fn create_note(
         &self,
         params: Parameters<CreateNoteParams>,
     ) -> Result<String, String> {
+        self.ensure_allowed("create_note")?;
         let params = params.0;
 
         // Process tags through the pipeline
@@ -861,12 +894,18 @@ impl ZkMcpServer {
 
     #[tool(
         name = "append_note",
-        description = "Append content to an existing note. Content is added after the current note body with a preceding newline."
+        description = "Append content to an existing note. Content is added after the current note body with a preceding newline. Additive: existing content is kept.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     pub async fn append_note(
         &self,
         params: Parameters<AppendNoteParams>,
     ) -> Result<String, String> {
+        self.ensure_allowed("append_note")?;
         let params = params.0;
         let canonical = self.validate_note_path(&params.path)?;
 
@@ -890,7 +929,8 @@ impl ZkMcpServer {
 
     #[tool(
         name = "get_backlinks",
-        description = "Get the link graph for a note: incoming backlinks (notes that link to it) and outgoing links (notes it links to)."
+        description = "Get the link graph for a note: incoming backlinks (notes that link to it) and outgoing links (notes it links to).",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn get_backlinks(
         &self,
@@ -917,7 +957,8 @@ impl ZkMcpServer {
 
     #[tool(
         name = "get_recent_notes",
-        description = "Get recently created notes. Supports period shortcuts: 'today', 'last 3 days', 'this week', 'this month'. Returns notes sorted by creation date (newest first)."
+        description = "Get recently created notes. Supports period shortcuts: 'today', 'last 3 days', 'this week', 'this month'. Returns notes sorted by creation date (newest first).",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn get_recent_notes(
         &self,
@@ -950,7 +991,8 @@ impl ZkMcpServer {
 
     #[tool(
         name = "list_tags",
-        description = "List all tags in the knowledge base with their usage counts. Useful for discovering topics and browsing by category."
+        description = "List all tags in the knowledge base with their usage counts. Useful for discovering topics and browsing by category.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn list_tags(&self, params: Parameters<ListTagsParams>) -> Result<String, String> {
         let params = params.0;
@@ -975,7 +1017,8 @@ impl ZkMcpServer {
 
     #[tool(
         name = "tag_stats",
-        description = "Get tag statistics: total counts, top tags by usage, and tag co-occurrence analysis (tags that frequently appear together)."
+        description = "Get tag statistics: total counts, top tags by usage, and tag co-occurrence analysis (tags that frequently appear together).",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn tag_stats(&self, params: Parameters<TagStatsParams>) -> Result<String, String> {
         let params = params.0;
@@ -1052,7 +1095,8 @@ impl ZkMcpServer {
 
     #[tool(
         name = "find_related_context",
-        description = "Find notes related to given keywords (project names, technologies, etc.). Returns notes ranked by relevance score based on keyword matches."
+        description = "Find notes related to given keywords (project names, technologies, etc.). Returns notes ranked by relevance score based on keyword matches.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn find_related_context(
         &self,
@@ -1112,7 +1156,8 @@ impl ZkMcpServer {
 
     #[tool(
         name = "notebook_health",
-        description = "Run health checks on the notebook. Available checks: 'stubs' (short notes < threshold words), 'orphans' (no links), 'tagless' (no tags). Returns issues grouped by check type."
+        description = "Run health checks on the notebook. Available checks: 'stubs' (short notes < threshold words), 'orphans' (no links), 'tagless' (no tags). Returns issues grouped by check type.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn notebook_health(
         &self,
@@ -1196,12 +1241,18 @@ impl ZkMcpServer {
 
     #[tool(
         name = "update_note",
-        description = "Update an existing note's content. By default, preserves the YAML frontmatter and replaces only the body. Set preserve_frontmatter to false to overwrite the entire file."
+        description = "Update an existing note's content. By default, preserves the YAML frontmatter and replaces only the body. Set preserve_frontmatter to false to overwrite the entire file. Destructive: the previous body or file is replaced, not kept.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
     )]
     pub async fn update_note(
         &self,
         params: Parameters<UpdateNoteParams>,
     ) -> Result<String, String> {
+        self.ensure_allowed("update_note")?;
         let params = params.0;
         let canonical = self.validate_note_path(&params.path)?;
         let preserve = params.preserve_frontmatter.unwrap_or(true);
@@ -1284,12 +1335,18 @@ impl ZkMcpServer {
 
     #[tool(
         name = "delete_note",
-        description = "Delete a note from the notebook. Requires confirm=true as a safety mechanism. Returns backlink information so the caller can update referencing notes."
+        description = "Delete a note from the notebook. Requires confirm=true as a safety mechanism. Returns backlink information so the caller can update referencing notes. Destructive: the file is removed and cannot be recovered through this server.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
     )]
     pub async fn delete_note(
         &self,
         params: Parameters<DeleteNoteParams>,
     ) -> Result<String, String> {
+        self.ensure_allowed("delete_note")?;
         let params = params.0;
 
         if !params.confirm {
@@ -1323,12 +1380,18 @@ impl ZkMcpServer {
 
     #[tool(
         name = "update_frontmatter",
-        description = "Atomically update a note's YAML frontmatter. Supports setting/deleting fields and adding/removing tags. Tags are processed through the normalization pipeline. The note body is preserved."
+        description = "Atomically update a note's YAML frontmatter. Supports setting/deleting fields and adding/removing tags. Tags are processed through the normalization pipeline. The note body is preserved. Destructive: set and delete replace or remove existing frontmatter fields.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
     )]
     pub async fn update_frontmatter(
         &self,
         params: Parameters<UpdateFrontmatterParams>,
     ) -> Result<String, String> {
+        self.ensure_allowed("update_frontmatter")?;
         let params = params.0;
         let canonical = self.validate_note_path(&params.path)?;
 
@@ -1469,9 +1532,15 @@ impl ZkMcpServer {
 
     #[tool(
         name = "move_note",
-        description = "Move or rename a note within the notebook. Returns backlink information for notes that may need their links updated."
+        description = "Move or rename a note within the notebook. Returns backlink information for notes that may need their links updated. Destructive: the note leaves its old path, so links to the old path break.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
     )]
     pub async fn move_note(&self, params: Parameters<MoveNoteParams>) -> Result<String, String> {
+        self.ensure_allowed("move_note")?;
         let params = params.0;
         let canonical_src = self.validate_note_path(&params.path)?;
 
@@ -1530,7 +1599,8 @@ impl ZkMcpServer {
 
     #[tool(
         name = "batch_read_notes",
-        description = "Read multiple notes at once. Returns an array of note contents with parsed frontmatter. More efficient than calling read_note multiple times."
+        description = "Read multiple notes at once. Returns an array of note contents with parsed frontmatter. More efficient than calling read_note multiple times.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn batch_read_notes(
         &self,
@@ -1565,7 +1635,8 @@ impl ZkMcpServer {
 
     #[tool(
         name = "list_directories",
-        description = "List the directory structure of the notebook. Useful for understanding how notes are organized (e.g., journal/, notes/, projects/)."
+        description = "List the directory structure of the notebook. Useful for understanding how notes are organized (e.g., journal/, notes/, projects/).",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn list_directories(
         &self,
@@ -1598,7 +1669,8 @@ impl ZkMcpServer {
 
     #[tool(
         name = "note_templates",
-        description = "Get a structured markdown template for a specific note type. Available types: journal, decision-record, til, meeting, bug-report."
+        description = "Get a structured markdown template for a specific note type. Available types: journal, decision-record, til, meeting, bug-report.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn note_templates(
         &self,
@@ -1632,7 +1704,8 @@ impl ZkMcpServer {
 
     #[tool(
         name = "extract_todos",
-        description = "Extract TODO items across the notebook. Finds unchecked checkboxes (- [ ]), TODO:, FIXME:, and HACK: markers. Returns items with source note path and line content."
+        description = "Extract TODO items across the notebook. Finds unchecked checkboxes (- [ ]), TODO:, FIXME:, and HACK: markers. Returns items with source note path and line content.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn extract_todos(
         &self,
@@ -1704,7 +1777,8 @@ impl ZkMcpServer {
 
     #[tool(
         name = "suggest_links",
-        description = "Suggest notes that could be linked from the given note, based on shared keywords and tags. Excludes already-linked notes."
+        description = "Suggest notes that could be linked from the given note, based on shared keywords and tags. Excludes already-linked notes.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn suggest_links(
         &self,
@@ -1816,7 +1890,8 @@ impl ZkMcpServer {
 
     #[tool(
         name = "find_duplicates",
-        description = "Find duplicate or similar notes based on title similarity (Jaro-Winkler) and shared tags. Specify a path to find duplicates of a specific note, or omit to scan the entire notebook."
+        description = "Find duplicate or similar notes based on title similarity (Jaro-Winkler) and shared tags. Specify a path to find duplicates of a specific note, or omit to scan the entire notebook.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn find_duplicates(
         &self,
@@ -1950,7 +2025,8 @@ impl ZkMcpServer {
 
     #[tool(
         name = "notebook_timeline",
-        description = "Get a timeline view of notebook activity grouped by day or tag. Shows note counts, top tags, and note summaries per group."
+        description = "Get a timeline view of notebook activity grouped by day or tag. Shows note counts, top tags, and note summaries per group.",
+        annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn notebook_timeline(
         &self,
@@ -2062,12 +2138,18 @@ impl ZkMcpServer {
 
     #[tool(
         name = "smart_create_note",
-        description = "Create a note with automatic tag suggestions, duplicate detection, and related note discovery. A smarter version of create_note that provides rich feedback."
+        description = "Create a note with automatic tag suggestions, duplicate detection, and related note discovery. A smarter version of create_note that provides rich feedback. Adds a new file; it never modifies an existing note.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
     )]
     pub async fn smart_create_note(
         &self,
         params: Parameters<SmartCreateNoteParams>,
     ) -> Result<String, String> {
+        self.ensure_allowed("smart_create_note")?;
         let params = params.0;
         let auto_tag = params.auto_tag.unwrap_or(true);
         let find_related = params.find_related.unwrap_or(true);
@@ -2768,6 +2850,7 @@ impl ServerHandler for ZkMcpServer {
                 .enable_resources()
                 .build(),
         )
+        .with_instructions(format!("{} {}", INSTRUCTIONS, self.access().description()))
     }
 
     async fn list_resources(
@@ -2942,5 +3025,126 @@ impl ServerHandler for ZkMcpServer {
                 meta: None,
             },
         ]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::{WRITE_TOOLS, is_destructive_tool, is_write_tool};
+
+    fn server_with(allow_writes: bool, allow_destructive: bool) -> ZkMcpServer {
+        let mut config = Config::default();
+        config.general.allow_writes = allow_writes;
+        config.general.allow_destructive = Some(allow_destructive);
+        ZkMcpServer::new(config)
+    }
+
+    #[test]
+    fn every_tool_carries_annotations_matching_its_classification() {
+        let server = server_with(true, true);
+        let tools = server.tool_router.list_all();
+        assert!(!tools.is_empty(), "no tools advertised");
+        for tool in &tools {
+            let name = tool.name.as_ref();
+            let annotations = tool
+                .annotations
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} has no annotations"));
+            let read_only = is_write_tool(name);
+            assert_eq!(
+                annotations.read_only_hint,
+                Some(!read_only),
+                "{name}: read_only_hint {} but is_write_tool is {read_only}",
+                annotations.read_only_hint.unwrap_or(false),
+            );
+            assert_eq!(
+                annotations.open_world_hint,
+                Some(false),
+                "{name}: open_world_hint {} but this server's domain is one closed notebook",
+                annotations.open_world_hint.unwrap_or(true),
+            );
+            if read_only {
+                assert_eq!(
+                    annotations.destructive_hint,
+                    Some(is_destructive_tool(name)),
+                    "{name}: destructive_hint disagrees with is_destructive_tool",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn classification_names_only_advertised_tools() {
+        let server = server_with(true, true);
+        let advertised: Vec<String> = server
+            .tool_router
+            .list_all()
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        for tool in WRITE_TOOLS {
+            assert!(
+                advertised.iter().any(|name| name == tool),
+                "{tool} classified as a write tool but not advertised"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_mode_removes_every_write_tool() {
+        let server = server_with(false, false);
+        let advertised: Vec<String> = server
+            .tool_router
+            .list_all()
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        assert!(
+            !advertised.is_empty(),
+            "read-only server advertises nothing"
+        );
+        for tool in &advertised {
+            assert!(!is_write_tool(tool), "{tool} is offered in read-only mode");
+        }
+        // The guard refuses a write tool behind the mode's back, naming the remedy.
+        let message = server.ensure_allowed("delete_note").unwrap_err();
+        assert!(message.contains("--read-only"), "{message}");
+    }
+
+    #[test]
+    fn additive_mode_keeps_additive_writes_and_removes_destructive_ones() {
+        let server = server_with(true, false);
+        assert!(server.tool_router.has_route("create_note"));
+        assert!(server.tool_router.has_route("append_note"));
+        assert!(server.tool_router.has_route("smart_create_note"));
+        for tool in [
+            "update_note",
+            "delete_note",
+            "update_frontmatter",
+            "move_note",
+        ] {
+            assert!(
+                !server.tool_router.has_route(tool),
+                "{tool} offered additively"
+            );
+        }
+        let message = server.ensure_allowed("delete_note").unwrap_err();
+        assert!(message.contains("--disable-destructive"), "{message}");
+        // Read-only tools stay offered in every mode.
+        assert!(server.tool_router.has_route("search_notes"));
+        assert!(server.access().allows("search_notes"));
+    }
+
+    #[test]
+    fn instructions_state_the_mode() {
+        use rmcp::ServerHandler as _;
+        let full = server_with(true, true).get_info();
+        let full = full.instructions.expect("full mode instructions");
+        let read_only = server_with(false, false).get_info();
+        let read_only = read_only.instructions.expect("read-only instructions");
+        assert_ne!(full, read_only);
+        assert!(read_only.contains("--read-only"), "{read_only}");
+        assert!(full.contains("destructive"), "{full}");
     }
 }

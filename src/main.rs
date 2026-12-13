@@ -1,3 +1,4 @@
+mod access;
 mod config;
 mod error;
 mod frontmatter;
@@ -30,6 +31,13 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         notebook_dir = %config.general.notebook_dir.display(),
         "starting zk-mcp server"
+    );
+
+    let access = config.access();
+    tracing::info!(
+        writes = access.writes,
+        destructive = access.destructive,
+        "access mode"
     );
 
     let server = ZkMcpServer::new(config);

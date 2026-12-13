@@ -37,6 +37,14 @@ pub struct GeneralConfig {
     pub default_limit: usize,
     pub max_content_length: usize,
     pub auto_backlinks: bool,
+    /// Offer the write tools. When false the server is read-only and the
+    /// write tools are not offered at all. Set by --read-only, with
+    /// ZK_ALLOW_WRITES as the environment form.
+    pub allow_writes: bool,
+    /// Offer the destructive write tools (update, delete, move). When unset
+    /// the value follows allow_writes. Set by --disable-destructive, with
+    /// ZK_ALLOW_DESTRUCTIVE as the environment form.
+    pub allow_destructive: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -61,6 +69,8 @@ impl Default for GeneralConfig {
             default_limit: 20,
             max_content_length: 10000,
             auto_backlinks: true,
+            allow_writes: true,
+            allow_destructive: None,
         }
     }
 }
@@ -123,7 +133,36 @@ impl Config {
         let dir_str = config.general.notebook_dir.to_string_lossy().to_string();
         config.general.notebook_dir = expand_tilde(&dir_str);
 
+        // Access policy: a CLI flag beats its environment variable, which
+        // beats the config value. The destructive flag defaults to
+        // following the write flag, so it is resolved after both.
+        if let Some(enabled) = parse_bool_env("ZK_ALLOW_WRITES") {
+            config.general.allow_writes = enabled;
+        }
+        if has_flag("--read-only") {
+            config.general.allow_writes = false;
+        }
+        if let Some(enabled) = parse_bool_env("ZK_ALLOW_DESTRUCTIVE") {
+            config.general.allow_destructive = Some(enabled);
+        }
+        if has_flag("--disable-destructive") {
+            config.general.allow_destructive = Some(false);
+        }
+        if config.general.allow_destructive.is_none() {
+            config.general.allow_destructive = Some(config.general.allow_writes);
+        }
+
         Ok(config)
+    }
+
+    /// The access mode resolved from flags, environment, and config.
+    pub fn access(&self) -> crate::access::Access {
+        crate::access::Access::new(
+            self.general.allow_writes,
+            self.general
+                .allow_destructive
+                .unwrap_or(self.general.allow_writes),
+        )
     }
 
     fn load_from_file() -> Result<Self, ZkMcpError> {
@@ -149,6 +188,22 @@ impl Config {
             }
         }
         None
+    }
+}
+
+/// Whether the given flag appears in the process arguments.
+fn has_flag(flag: &str) -> bool {
+    std::env::args().any(|arg| arg == flag)
+}
+
+/// Parse a boolean environment variable. Accepts true/false (any case) and
+/// 1/0; anything else leaves the existing value alone.
+fn parse_bool_env(name: &str) -> Option<bool> {
+    let value = std::env::var(name).ok()?;
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Some(true),
+        "false" | "0" | "no" => Some(false),
+        _ => None,
     }
 }
 
@@ -192,6 +247,28 @@ golang = "go"
         assert_eq!(config.tags.similarity_threshold, 0.9);
         assert_eq!(config.tags.aliases.get("typescript").unwrap(), "ts");
         assert_eq!(config.tags.aliases.get("golang").unwrap(), "go");
+    }
+
+    #[test]
+    fn default_access_allows_writes_and_destructive() {
+        let config = Config::default();
+        assert!(config.access().writes);
+        assert!(config.access().destructive);
+    }
+
+    #[test]
+    fn config_writes_flag_parses() {
+        let config: Config = toml::from_str("[general]\nallow_writes = false\n").unwrap();
+        assert!(!config.access().writes);
+        assert!(!config.access().destructive);
+    }
+
+    #[test]
+    fn config_destructive_flag_parses() {
+        let config: Config =
+            toml::from_str("[general]\nallow_writes = true\nallow_destructive = false\n").unwrap();
+        assert!(config.access().writes);
+        assert!(!config.access().destructive);
     }
 
     #[test]
