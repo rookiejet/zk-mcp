@@ -312,21 +312,32 @@ impl ZkMcpServer {
         let parsed = frontmatter::parse_note(&raw);
 
         let mut response = serde_json::Map::new();
-        response.insert("path".to_string(), serde_json::Value::String(path.to_string()));
+        response.insert(
+            "path".to_string(),
+            serde_json::Value::String(path.to_string()),
+        );
 
         if let Some(fm) = &parsed.frontmatter {
             let mut fm_obj = serde_json::Map::new();
             if let Some(title) = &fm.title {
-                fm_obj.insert("title".to_string(), serde_json::Value::String(title.clone()));
+                fm_obj.insert(
+                    "title".to_string(),
+                    serde_json::Value::String(title.clone()),
+                );
             }
             if let Some(created) = &fm.created {
-                fm_obj.insert("created".to_string(), serde_json::Value::String(created.clone()));
+                fm_obj.insert(
+                    "created".to_string(),
+                    serde_json::Value::String(created.clone()),
+                );
             }
             if let Some(tags) = &fm.tags {
                 fm_obj.insert(
                     "tags".to_string(),
                     serde_json::Value::Array(
-                        tags.iter().map(|t| serde_json::Value::String(t.clone())).collect(),
+                        tags.iter()
+                            .map(|t| serde_json::Value::String(t.clone()))
+                            .collect(),
                     ),
                 );
             }
@@ -348,8 +359,7 @@ impl ZkMcpServer {
         };
         response.insert("content".to_string(), serde_json::Value::String(content));
 
-        if include_backlinks
-            && let Ok(incoming) = self.zk_runner.get_links_to(path, Some(10)).await
+        if include_backlinks && let Ok(incoming) = self.zk_runner.get_links_to(path, Some(10)).await
         {
             response.insert(
                 "backlinks".to_string(),
@@ -1461,10 +1471,7 @@ impl ZkMcpServer {
         name = "move_note",
         description = "Move or rename a note within the notebook. Returns backlink information for notes that may need their links updated."
     )]
-    pub async fn move_note(
-        &self,
-        params: Parameters<MoveNoteParams>,
-    ) -> Result<String, String> {
+    pub async fn move_note(&self, params: Parameters<MoveNoteParams>) -> Result<String, String> {
         let params = params.0;
         let canonical_src = self.validate_note_path(&params.path)?;
 
@@ -1497,10 +1504,7 @@ impl ZkMcpServer {
 
         // Check destination doesn't already exist
         if abs_new.exists() {
-            return Err(format!(
-                "Destination already exists: {}",
-                params.new_path
-            ));
+            return Err(format!("Destination already exists: {}", params.new_path));
         }
 
         // Check backlinks before moving
@@ -1603,9 +1607,13 @@ impl ZkMcpServer {
         let params = params.0;
         let content = match params.template_type.as_str() {
             "journal" => "## 作業内容\n\n- \n\n## 得られた知見\n\n- \n\n## 未完了事項\n\n- ",
-            "decision-record" => "## 背景\n\n\n\n## 選択肢\n\n1. \n2. \n\n## 決定\n\n\n\n## 理由\n\n",
+            "decision-record" => {
+                "## 背景\n\n\n\n## 選択肢\n\n1. \n2. \n\n## 決定\n\n\n\n## 理由\n\n"
+            }
             "til" => "## 学んだこと\n\n\n\n## コンテキスト\n\n\n\n## 参考\n\n- ",
-            "meeting" => "## 参加者\n\n- \n\n## アジェンダ\n\n1. \n\n## 決定事項\n\n- \n\n## アクションアイテム\n\n- [ ] ",
+            "meeting" => {
+                "## 参加者\n\n- \n\n## アジェンダ\n\n1. \n\n## 決定事項\n\n- \n\n## アクションアイテム\n\n- [ ] "
+            }
             "bug-report" => "## 症状\n\n\n\n## 再現手順\n\n1. \n\n## 原因\n\n\n\n## 対応\n\n",
             other => {
                 return Err(format!(
@@ -1666,7 +1674,10 @@ impl ZkMcpServer {
                     (true, false)
                 } else if trimmed.starts_with("- [x] ") || trimmed.starts_with("- [X] ") {
                     (true, true)
-                } else if trimmed.contains("TODO:") || trimmed.contains("FIXME:") || trimmed.contains("HACK:") {
+                } else if trimmed.contains("TODO:")
+                    || trimmed.contains("FIXME:")
+                    || trimmed.contains("HACK:")
+                {
                     (true, false)
                 } else {
                     (false, false)
@@ -1737,7 +1748,12 @@ impl ZkMcpServer {
         }
 
         // Search for related notes
-        let query = keywords.iter().take(10).cloned().collect::<Vec<_>>().join(" OR ");
+        let query = keywords
+            .iter()
+            .take(10)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" OR ");
         let opts = crate::zk_runner::SearchOptions {
             limit: Some(limit * 3),
             sort: Some("created-".to_string()),
@@ -1850,7 +1866,8 @@ impl ZkMcpServer {
                 .into_iter()
                 .filter(|n| n.path != *path)
                 .filter_map(|note| {
-                    let sim = strsim::jaro_winkler(&title.to_lowercase(), &note.title.to_lowercase());
+                    let sim =
+                        strsim::jaro_winkler(&title.to_lowercase(), &note.title.to_lowercase());
                     if sim >= threshold {
                         let shared: Vec<String> = tags
                             .iter()
@@ -1967,7 +1984,10 @@ impl ZkMcpServer {
                 std::collections::HashMap::new();
             for note in &notes {
                 if note.tags.is_empty() {
-                    tag_map.entry("(untagged)".to_string()).or_default().push(note);
+                    tag_map
+                        .entry("(untagged)".to_string())
+                        .or_default()
+                        .push(note);
                 } else {
                     for tag in &note.tags {
                         tag_map.entry(tag.clone()).or_default().push(note);
@@ -2094,11 +2114,7 @@ impl ZkMcpServer {
 
         // Step 2: Auto-tag suggestions
         let suggested_tags = if auto_tag {
-            let existing_tags = self
-                .zk_runner
-                .list_tags(None)
-                .await
-                .unwrap_or_default();
+            let existing_tags = self.zk_runner.list_tags(None).await.unwrap_or_default();
             let text = format!("{} {}", params.title, params.content).to_lowercase();
             let mut suggestions: Vec<(String, f64)> = existing_tags
                 .iter()
@@ -2216,7 +2232,12 @@ impl ZkMcpServer {
             all_kw.dedup();
 
             if !all_kw.is_empty() {
-                let query = all_kw.iter().take(10).cloned().collect::<Vec<_>>().join(" OR ");
+                let query = all_kw
+                    .iter()
+                    .take(10)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
                 let opts = crate::zk_runner::SearchOptions {
                     limit: Some(10),
                     sort: Some("created-".to_string()),
@@ -2272,7 +2293,8 @@ impl ZkMcpServer {
         });
         if let Some(result) = tag_result {
             response["tags"] = serde_json::to_value(&result).unwrap_or_default();
-            response["tags"]["suggested_tags"] = serde_json::to_value(&suggested_tags).unwrap_or_default();
+            response["tags"]["suggested_tags"] =
+                serde_json::to_value(&suggested_tags).unwrap_or_default();
         } else {
             response["tags"] = serde_json::json!({
                 "suggested_tags": suggested_tags,
@@ -2286,28 +2308,167 @@ impl ZkMcpServer {
 /// Extract keywords from text by splitting on whitespace and filtering stop words.
 fn extract_keywords_from_text(text: &str, max: usize) -> Vec<String> {
     let stop_words = [
-        "the", "a", "an", "is", "are", "was", "were", "be", "been", "being",
-        "have", "has", "had", "do", "does", "did", "will", "would", "could",
-        "should", "may", "might", "can", "shall", "to", "of", "in", "for",
-        "on", "with", "at", "by", "from", "as", "into", "through", "during",
-        "before", "after", "above", "below", "between", "under", "and", "but",
-        "or", "nor", "not", "so", "yet", "both", "either", "neither", "each",
-        "every", "all", "any", "few", "more", "most", "other", "some", "such",
-        "no", "only", "own", "same", "than", "too", "very", "just", "because",
-        "about", "it", "its", "this", "that", "these", "those", "my", "your",
-        "his", "her", "we", "they", "them", "their", "our", "us", "me", "him",
-        "i", "you", "he", "she", "if", "then", "else", "when", "up", "out",
+        "the",
+        "a",
+        "an",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "have",
+        "has",
+        "had",
+        "do",
+        "does",
+        "did",
+        "will",
+        "would",
+        "could",
+        "should",
+        "may",
+        "might",
+        "can",
+        "shall",
+        "to",
+        "of",
+        "in",
+        "for",
+        "on",
+        "with",
+        "at",
+        "by",
+        "from",
+        "as",
+        "into",
+        "through",
+        "during",
+        "before",
+        "after",
+        "above",
+        "below",
+        "between",
+        "under",
+        "and",
+        "but",
+        "or",
+        "nor",
+        "not",
+        "so",
+        "yet",
+        "both",
+        "either",
+        "neither",
+        "each",
+        "every",
+        "all",
+        "any",
+        "few",
+        "more",
+        "most",
+        "other",
+        "some",
+        "such",
+        "no",
+        "only",
+        "own",
+        "same",
+        "than",
+        "too",
+        "very",
+        "just",
+        "because",
+        "about",
+        "it",
+        "its",
+        "this",
+        "that",
+        "these",
+        "those",
+        "my",
+        "your",
+        "his",
+        "her",
+        "we",
+        "they",
+        "them",
+        "their",
+        "our",
+        "us",
+        "me",
+        "him",
+        "i",
+        "you",
+        "he",
+        "she",
+        "if",
+        "then",
+        "else",
+        "when",
+        "up",
+        "out",
         // Japanese particles and common words
-        "の", "に", "は", "を", "が", "で", "と", "も", "や", "か",
-        "から", "まで", "より", "へ", "な", "だ", "です", "ます", "ない",
-        "する", "した", "して", "される", "された", "できる", "ある", "いる",
-        "こと", "もの", "ため", "よう", "それ", "これ", "その", "この",
+        "の",
+        "に",
+        "は",
+        "を",
+        "が",
+        "で",
+        "と",
+        "も",
+        "や",
+        "か",
+        "から",
+        "まで",
+        "より",
+        "へ",
+        "な",
+        "だ",
+        "です",
+        "ます",
+        "ない",
+        "する",
+        "した",
+        "して",
+        "される",
+        "された",
+        "できる",
+        "ある",
+        "いる",
+        "こと",
+        "もの",
+        "ため",
+        "よう",
+        "それ",
+        "これ",
+        "その",
+        "この",
     ];
 
-    let mut word_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for word in text.split(|c: char| c.is_whitespace() || c == '/' || c == '-' || c == '_' || c == ',' || c == '.' || c == ':' || c == ';' || c == '(' || c == ')' || c == '[' || c == ']' || c == '#') {
+    let mut word_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for word in text.split(|c: char| {
+        c.is_whitespace()
+            || c == '/'
+            || c == '-'
+            || c == '_'
+            || c == ','
+            || c == '.'
+            || c == ':'
+            || c == ';'
+            || c == '('
+            || c == ')'
+            || c == '['
+            || c == ']'
+            || c == '#'
+    }) {
         let w = word.trim().to_lowercase();
-        if w.len() >= 2 && !stop_words.contains(&w.as_str()) && !w.chars().all(|c| c.is_ascii_digit()) {
+        if w.len() >= 2
+            && !stop_words.contains(&w.as_str())
+            && !w.chars().all(|c| c.is_ascii_digit())
+        {
             *word_counts.entry(w).or_insert(0) += 1;
         }
     }
@@ -2372,63 +2533,65 @@ fn list_dir_recursive<'a>(
     dir: &'a std::path::Path,
     notebook_root: &'a std::path::Path,
     depth: usize,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<serde_json::Value>, String>> + Send + 'a>> {
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Vec<serde_json::Value>, String>> + Send + 'a>,
+> {
     Box::pin(async move {
-    let mut entries = Vec::new();
-    let mut read_dir = tokio::fs::read_dir(dir)
-        .await
-        .map_err(|e| format!("Failed to read directory: {}", e))?;
-
-    let mut items = Vec::new();
-    while let Some(entry) = read_dir
-        .next_entry()
-        .await
-        .map_err(|e| format!("Failed to read entry: {}", e))?
-    {
-        let name = entry.file_name().to_string_lossy().to_string();
-        // Skip hidden files/dirs and .zk directory
-        if name.starts_with('.') {
-            continue;
-        }
-        items.push(entry);
-    }
-
-    // Sort entries by name for consistent output
-    items.sort_by_key(|a| a.file_name());
-
-    for entry in items {
-        let file_type = entry
-            .file_type()
+        let mut entries = Vec::new();
+        let mut read_dir = tokio::fs::read_dir(dir)
             .await
-            .map_err(|e| format!("Failed to get file type: {}", e))?;
-        let rel_path = entry
-            .path()
-            .strip_prefix(notebook_root)
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| entry.file_name().to_string_lossy().to_string());
+            .map_err(|e| format!("Failed to read directory: {}", e))?;
 
-        if file_type.is_dir() {
-            let mut dir_entry = serde_json::json!({
-                "path": rel_path,
-                "type": "directory",
-                "name": entry.file_name().to_string_lossy(),
-            });
-            if depth > 1 {
-                let children =
-                    list_dir_recursive(&entry.path(), notebook_root, depth - 1).await?;
-                dir_entry["children"] = serde_json::Value::Array(children);
+        let mut items = Vec::new();
+        while let Some(entry) = read_dir
+            .next_entry()
+            .await
+            .map_err(|e| format!("Failed to read entry: {}", e))?
+        {
+            let name = entry.file_name().to_string_lossy().to_string();
+            // Skip hidden files/dirs and .zk directory
+            if name.starts_with('.') {
+                continue;
             }
-            entries.push(dir_entry);
-        } else if file_type.is_file() {
-            entries.push(serde_json::json!({
-                "path": rel_path,
-                "type": "file",
-                "name": entry.file_name().to_string_lossy(),
-            }));
+            items.push(entry);
         }
-    }
 
-    Ok(entries)
+        // Sort entries by name for consistent output
+        items.sort_by_key(|a| a.file_name());
+
+        for entry in items {
+            let file_type = entry
+                .file_type()
+                .await
+                .map_err(|e| format!("Failed to get file type: {}", e))?;
+            let rel_path = entry
+                .path()
+                .strip_prefix(notebook_root)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| entry.file_name().to_string_lossy().to_string());
+
+            if file_type.is_dir() {
+                let mut dir_entry = serde_json::json!({
+                    "path": rel_path,
+                    "type": "directory",
+                    "name": entry.file_name().to_string_lossy(),
+                });
+                if depth > 1 {
+                    let children =
+                        list_dir_recursive(&entry.path(), notebook_root, depth - 1).await?;
+                    dir_entry["children"] = serde_json::Value::Array(children);
+                }
+                entries.push(dir_entry);
+            } else if file_type.is_file() {
+                entries.push(serde_json::json!({
+                    "path": rel_path,
+                    "type": "file",
+                    "name": entry.file_name().to_string_lossy(),
+                }));
+            }
+        }
+
+        Ok(entries)
     })
 }
 
@@ -2571,8 +2734,8 @@ impl ZkMcpServer {
         }
 
         let keywords_display = keywords.join(", ");
-        let keywords_json = serde_json::to_string(&keywords)
-            .unwrap_or_else(|_| format!("{:?}", keywords));
+        let keywords_json =
+            serde_json::to_string(&keywords).unwrap_or_else(|_| format!("{:?}", keywords));
         Ok(GetPromptResult::new(vec![PromptMessage::new_text(
             PromptMessageRole::User,
             format!(
