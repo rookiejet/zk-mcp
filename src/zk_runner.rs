@@ -174,7 +174,9 @@ impl ZkRunner {
         Ok(raw_notes.into_iter().map(|n| self.to_note(n)).collect())
     }
 
-    /// List all tags.
+    /// List all tags. The public sort vocabulary is "name" and "count";
+    /// zk's CLI calls the count sort "note-count", so "count" is mapped
+    /// here (any other value is passed through unchanged).
     pub async fn list_tags(&self, sort: Option<&str>) -> Result<Vec<ZkTag>, ZkMcpError> {
         let mut args = vec![
             "tag".to_string(),
@@ -187,7 +189,7 @@ impl ZkRunner {
 
         if let Some(sort) = sort {
             args.push("--sort".to_string());
-            args.push(sort.to_string());
+            args.push(tag_sort_term(sort));
         }
 
         let output = self.run_zk(&args).await?;
@@ -241,7 +243,7 @@ impl ZkRunner {
             "--quiet".to_string(),
             "--no-pager".to_string(),
             "--link-to".to_string(),
-            path.to_string(),
+            link_ref(path),
         ];
         if let Some(limit) = limit {
             args.push("--limit".to_string());
@@ -264,7 +266,7 @@ impl ZkRunner {
             "--quiet".to_string(),
             "--no-pager".to_string(),
             "--linked-by".to_string(),
-            path.to_string(),
+            link_ref(path),
         ];
         if let Some(limit) = limit {
             args.push("--limit".to_string());
@@ -347,6 +349,31 @@ impl ZkRunner {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| abs_path.to_string())
     }
+}
+
+/// Map the public tag sort vocabulary onto zk CLI terms.
+fn tag_sort_term(sort: &str) -> String {
+    match sort {
+        "count" => "note-count".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Normalize a notebook-relative note path into the reference form the zk
+/// CLI accepts for `--link-to` / `--linked-by`.
+///
+/// zk resolves these arguments as wikilink-style references against its
+/// index, and on Windows it rejects any form carrying the `.md` extension
+/// or backslash separators ("could not find notes at: ..."). The accepted
+/// form is the extensionless path with forward slashes, e.g.
+/// `unix/z7iv` for `unix/z7iv.md`. Root-level names also work with the
+/// extension, but stripping it uniformly is harmless.
+fn link_ref(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    normalized
+        .strip_suffix(".md")
+        .unwrap_or(&normalized)
+        .to_string()
 }
 
 /// Parse jsonl output (one JSON object per line).
@@ -493,6 +520,23 @@ mod tests {
         };
         let note = runner.to_note(raw);
         assert_eq!(note.title, "From Lead");
+    }
+
+    #[test]
+    fn test_tag_sort_term() {
+        assert_eq!(tag_sort_term("count"), "note-count");
+        assert_eq!(tag_sort_term("name"), "name");
+        assert_eq!(tag_sort_term("note-count"), "note-count");
+    }
+
+    #[test]
+    fn test_link_ref() {
+        assert_eq!(link_ref("unix/z7iv.md"), "unix/z7iv");
+        assert_eq!(link_ref("unix\\z7iv.md"), "unix/z7iv");
+        assert_eq!(link_ref("grocery.md"), "grocery");
+        assert_eq!(link_ref("unix/z7iv"), "unix/z7iv");
+        // Only a trailing .md is stripped.
+        assert_eq!(link_ref("notes/a.md.b.md"), "notes/a.md.b");
     }
 
     #[test]

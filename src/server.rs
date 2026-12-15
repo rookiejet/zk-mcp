@@ -82,7 +82,7 @@ pub struct ListNotesParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GetRecentNotesParams {
-    /// Time period: "today", "last 3 days", "this week", "this month", or a date string.
+    /// Time period: "today", "last 3 days", "this week", "this month", or a date string (default: "this week").
     pub period: Option<String>,
     /// Maximum number of results (default: 10).
     pub limit: Option<usize>,
@@ -383,12 +383,23 @@ impl ZkMcpServer {
         };
         response.insert("content".to_string(), serde_json::Value::String(content));
 
-        if include_backlinks && let Ok(incoming) = self.zk_runner.get_links_to(path, Some(10)).await
-        {
-            response.insert(
-                "backlinks".to_string(),
-                serde_json::to_value(&incoming).unwrap_or_default(),
-            );
+        if include_backlinks {
+            // Always emit the key when requested: an empty array when the
+            // note has no linkers, an error object when the lookup fails.
+            match self.zk_runner.get_links_to(path, Some(10)).await {
+                Ok(incoming) => {
+                    response.insert(
+                        "backlinks".to_string(),
+                        serde_json::to_value(&incoming).unwrap_or_default(),
+                    );
+                }
+                Err(e) => {
+                    response.insert(
+                        "backlinks".to_string(),
+                        serde_json::json!({ "error": e.to_string() }),
+                    );
+                }
+            }
         }
 
         Ok(serde_json::Value::Object(response))
@@ -823,6 +834,13 @@ impl ZkMcpServer {
             let parsed = frontmatter::parse_note(&raw);
             let mut fm = parsed.frontmatter.unwrap_or_default();
 
+            // zk new does not necessarily write a title into frontmatter;
+            // record the requested title so listings show it instead of
+            // the file slug.
+            if fm.title.is_none() {
+                fm.title = Some(params.title.clone());
+            }
+
             // Merge tags into frontmatter
             if let Some(ref result) = tag_result {
                 let mut tags = fm.tags.unwrap_or_default();
@@ -957,7 +975,7 @@ impl ZkMcpServer {
 
     #[tool(
         name = "get_recent_notes",
-        description = "Get recently created notes. Supports period shortcuts: 'today', 'last 3 days', 'this week', 'this month'. Returns notes sorted by creation date (newest first).",
+        description = "Get recently created notes. Supports period shortcuts: 'today', 'last 3 days', 'this week', 'this month' (default: 'this week' when period is omitted). Returns notes sorted by creation date (newest first).",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn get_recent_notes(
@@ -966,9 +984,9 @@ impl ZkMcpServer {
     ) -> Result<String, String> {
         let params = params.0;
         let created_after = match params.period.as_deref() {
-            Some("today") | None => "today".to_string(),
+            Some("today") => "today".to_string(),
             Some("last 3 days") => "3 days ago".to_string(),
-            Some("this week") => "7 days ago".to_string(),
+            Some("this week") | None => "7 days ago".to_string(),
             Some("this month") => "1 month ago".to_string(),
             Some(other) => other.to_string(),
         };
@@ -1070,7 +1088,7 @@ impl ZkMcpServer {
         }
 
         let mut co_pairs: Vec<_> = co_occurrence.into_iter().collect();
-        co_pairs.sort_by(|a, b| b.1.cmp(&a.1));
+        co_pairs.sort_by_key(|a| std::cmp::Reverse(a.1));
         let co_pairs: Vec<serde_json::Value> = co_pairs
             .into_iter()
             .take(20)
@@ -1147,7 +1165,7 @@ impl ZkMcpServer {
             })
             .collect();
 
-        scored.sort_by(|a, b| b.1.cmp(&a.1));
+        scored.sort_by_key(|a| std::cmp::Reverse(a.1));
         let results: Vec<serde_json::Value> =
             scored.into_iter().take(limit).map(|(v, _)| v).collect();
 
@@ -1849,13 +1867,16 @@ impl ZkMcpServer {
             .map(|n| n.path)
             .collect();
 
-        // Score and filter
+        // Score and filter. Candidates come from an OR search over the
+        // full note (title, body, tags), so score against title, tags and
+        // snippet alike, and drop anything that matches nothing.
         let keywords_lower: Vec<String> = keywords.iter().map(|k| k.to_lowercase()).collect();
         let mut scored: Vec<serde_json::Value> = candidates
             .into_iter()
             .filter(|n| n.path != params.path && !outgoing.contains(&n.path))
-            .map(|note| {
-                let text = format!("{} {}", note.title, note.tags.join(" ")).to_lowercase();
+            .filter_map(|note| {
+                let text = format!("{} {} {}", note.title, note.tags.join(" "), note.snippet)
+                    .to_lowercase();
                 let score: usize = keywords_lower
                     .iter()
                     .filter(|k| text.contains(k.as_str()))
@@ -1865,12 +1886,16 @@ impl ZkMcpServer {
                     .filter(|t| note.tags.contains(t))
                     .cloned()
                     .collect();
-                serde_json::json!({
+                let total = score + shared.len();
+                if total == 0 {
+                    return None;
+                }
+                Some(serde_json::json!({
                     "path": note.path,
                     "title": note.title,
-                    "relevance_score": score + shared.len(),
+                    "relevance_score": total,
                     "shared_tags": shared,
-                })
+                }))
             })
             .collect();
 
@@ -2072,7 +2097,7 @@ impl ZkMcpServer {
             }
             let mut groups: Vec<(String, Vec<&crate::zk_runner::ZkNote>)> =
                 tag_map.into_iter().collect();
-            groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+            groups.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
 
             groups
                 .into_iter()
@@ -2110,7 +2135,7 @@ impl ZkMcpServer {
                         }
                     }
                     let mut top_tags: Vec<(&str, usize)> = tag_counts.into_iter().collect();
-                    top_tags.sort_by(|a, b| b.1.cmp(&a.1));
+                    top_tags.sort_by_key(|a| std::cmp::Reverse(a.1));
                     let top_tags: Vec<&str> = top_tags.iter().take(3).map(|(t, _)| *t).collect();
 
                     let note_summaries: Vec<serde_json::Value> = notes
@@ -2250,6 +2275,13 @@ impl ZkMcpServer {
         let parsed_fm = frontmatter::parse_note(&raw);
         let mut fm = parsed_fm.frontmatter.unwrap_or_default();
 
+        // zk new does not necessarily write a title into frontmatter;
+        // record the requested title so listings show it instead of
+        // the file slug.
+        if fm.title.is_none() {
+            fm.title = Some(params.title.clone());
+        }
+
         // Merge tags
         if let Some(ref result) = tag_result {
             let mut tags = fm.tags.unwrap_or_default();
@@ -2335,17 +2367,22 @@ impl ZkMcpServer {
                 let mut related: Vec<serde_json::Value> = notes
                     .into_iter()
                     .filter(|n| n.path != created_path)
-                    .map(|note| {
-                        let text = format!("{} {}", note.title, note.tags.join(" ")).to_lowercase();
+                    .filter_map(|note| {
+                        let text =
+                            format!("{} {} {}", note.title, note.tags.join(" "), note.snippet)
+                                .to_lowercase();
                         let score: usize = kw_lower
                             .iter()
                             .filter(|k| text.contains(k.as_str()))
                             .count();
-                        serde_json::json!({
+                        if score == 0 {
+                            return None;
+                        }
+                        Some(serde_json::json!({
                             "path": note.path,
                             "title": note.title,
                             "relevance_score": score,
-                        })
+                        }))
                     })
                     .collect();
                 related.sort_by(|a, b| {
@@ -2556,7 +2593,7 @@ fn extract_keywords_from_text(text: &str, max: usize) -> Vec<String> {
     }
 
     let mut sorted: Vec<(String, usize)> = word_counts.into_iter().collect();
-    sorted.sort_by(|a, b| b.1.cmp(&a.1));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
     sorted.into_iter().take(max).map(|(w, _)| w).collect()
 }
 

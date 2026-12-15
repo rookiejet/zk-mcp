@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
@@ -7,8 +7,11 @@ pub struct Frontmatter {
     pub title: Option<String>,
     pub created: Option<String>,
     pub tags: Option<Vec<String>>,
+    /// BTreeMap (not HashMap) so re-serializing a parsed note writes extra
+    /// fields in a stable, sorted order instead of shuffling them on
+    /// every rewrite.
     #[serde(flatten)]
-    pub extra: HashMap<String, serde_yaml::Value>,
+    pub extra: BTreeMap<String, serde_yaml::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +152,22 @@ Body text."#;
         assert_eq!(fm.title.unwrap(), "No Tags");
         assert!(fm.tags.is_none());
         assert_eq!(parsed.content, "Body text");
+    }
+
+    #[test]
+    fn test_extra_fields_reserialize_in_stable_order() {
+        let input = "---\ntitle: Ordered\nzebra: 1\nalpha: 2\nmango: 3\n---\nBody.";
+        let parsed = parse_note(input);
+        let fm = parsed.frontmatter.unwrap();
+        let keys: Vec<&String> = fm.extra.keys().collect();
+        assert_eq!(
+            keys,
+            vec![
+                &"alpha".to_string(),
+                &"mango".to_string(),
+                &"zebra".to_string()
+            ]
+        );
     }
 
     #[test]
