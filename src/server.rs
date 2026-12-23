@@ -96,11 +96,22 @@ pub struct GetBacklinksParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateNoteParams {
-    /// Title for the new note.
+    /// Title for the new note. Rendered into the notebook's zk template
+    /// (where `{{title}}` appears) and used for the filename slug. Where
+    /// the template carries frontmatter, the title is recorded there too;
+    /// where it does not, the title lives only in the template's heading.
     pub title: String,
-    /// Markdown content for the note body (after frontmatter).
+    /// Markdown content for the note body, without the frontmatter. The
+    /// notebook's zk template supplies the scaffold (frontmatter block,
+    /// heading, and any fixed sections); this content is spliced into the
+    /// body region the template leaves after its heading, so do not repeat
+    /// the title heading here. Omit to create the note from the template
+    /// alone.
     pub content: Option<String>,
-    /// Tags to apply (will be processed through the tag pipeline for normalization and validation).
+    /// Tags to apply (processed through the tag pipeline). Stored in the
+    /// note's frontmatter when the template has one; otherwise appended
+    /// as a `#tag` line at the foot of the note, the placement this
+    /// notebook's hashtags convention uses.
     pub tags: Option<Vec<String>>,
     /// Note group (e.g., "journal", "knowledge"). Determines template and path.
     pub group: Option<String>,
@@ -118,10 +129,13 @@ pub struct AppendNoteParams {
 pub struct UpdateNoteParams {
     /// Path to the note relative to notebook root.
     pub path: String,
-    /// New markdown content for the note body.
+    /// New markdown content for the note body (without the frontmatter;
+    /// any frontmatter the note already has is kept unchanged, and a
+    /// frontmatter-free note keeps its opening title heading — do not
+    /// repeat it).
     pub content: String,
     /// If true (default), keep the existing YAML frontmatter and only replace the body.
-    /// If false, overwrite the entire file with content.
+    /// If false, overwrite the entire file with content as given.
     pub preserve_frontmatter: Option<bool>,
 }
 
@@ -137,13 +151,20 @@ pub struct DeleteNoteParams {
 pub struct UpdateFrontmatterParams {
     /// Path to the note relative to notebook root.
     pub path: String,
-    /// Key-value pairs to set/overwrite in frontmatter (e.g., {"status": "done"}).
+    /// Key-value pairs to set/overwrite in the note's YAML frontmatter
+    /// (e.g., {"status": "done"}). Applies only to notes that already
+    /// carry a frontmatter block; on a frontmatter-free note these fields
+    /// are recorded nowhere and the fields are ignored.
     pub set: Option<std::collections::HashMap<String, serde_json::Value>>,
     /// Keys to remove from frontmatter (e.g., ["draft", "status"]).
     pub delete: Option<Vec<String>>,
-    /// Tags to add (processed through the tag pipeline for normalization).
+    /// Tags to add (processed through the tag pipeline). Merged into the
+    /// frontmatter tag list where the note has frontmatter; otherwise
+    /// appended as `#hashtag`s at the foot of the note, and never causes
+    /// a frontmatter block to be created.
     pub add_tags: Option<Vec<String>>,
-    /// Tags to remove.
+    /// Tags to remove (from frontmatter, or as `#tag` text where the note
+    /// has none).
     pub remove_tags: Option<Vec<String>>,
 }
 
@@ -215,9 +236,11 @@ pub struct NotebookTimelineParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SmartCreateNoteParams {
-    /// Title for the new note.
+    /// Title for the new note (see create_note: rendered into the
+    /// notebook's zk template).
     pub title: String,
-    /// Markdown content for the note body.
+    /// Markdown content for the note body, without the frontmatter and
+    /// without the title heading — the template supplies both.
     pub content: String,
     /// Note group (e.g., "journal").
     pub group: Option<String>,
@@ -265,7 +288,126 @@ pub struct ProjectContextParams {
     pub project_keywords: String,
 }
 
-const INSTRUCTIONS: &str = "A zk notebook: search and read notes, and (unless this launch is read-only) create and edit them. Paths are relative to the notebook root. Note bodies are Markdown with YAML frontmatter; links use [[path]]. Run list_directories to see how the notebook is organized, and list_tags before creating tags.";
+const INSTRUCTIONS: &str = "A zk notebook: search and read notes, and (unless this launch is read-only) create and edit them. Paths are relative to the notebook root. Note structure follows the notebook's own zk template: create_note renders that template (its frontmatter block and heading, where it has them) and splices the given content into the body, so do not include frontmatter delimiters or the title heading in content. Links use [[path]]. Run list_directories to see how the notebook is organized, and list_tags before creating tags.";
+
+/// Where the caller's content belongs in a freshly rendered note.
+///
+/// `zk new` returns the notebook template with `{{title}}` (and any
+/// `{{extra.*}}`) substituted and the body region left empty. Content is
+/// spliced after the scaffold the template leaves behind:
+///
+/// - a template that opens with a frontmatter block keeps it, and the
+///   body follows the block;
+/// - a template that opens with a heading (this notebook's `# {{title}}`)
+///   keeps exactly that heading, and the body follows it — a leading H1
+///   in the caller's content is dropped so the title is never printed
+///   twice, once from the template and once from the payload;
+/// - a template with neither scaffold takes the content as the whole note.
+///
+/// In every case a note whose template has no frontmatter never gains one.
+fn splice_content(rendered: &str, content: &str) -> String {
+    if content.trim().is_empty() {
+        return rendered.to_string();
+    }
+    let parsed = frontmatter::parse_note(rendered);
+    match &parsed.frontmatter {
+        Some(fm) => {
+            // Rendered template carries frontmatter: keep it and place the
+            // caller's content after the block.
+            let block = frontmatter::render(fm);
+            frontmatter::assemble(&block, content)
+        }
+        None => {
+            let rest = rendered.trim_start_matches('\n');
+            // A template whose only structure is a leading heading keeps
+            // that heading; drop a duplicate H1 from the content so the
+            // title is not printed twice.
+            let (head, scaffold_rest) = match rest.find('\n') {
+                Some(idx) => (&rest[..idx], &rest[idx + 1..]),
+                None => (rest, ""),
+            };
+            let is_heading = head.trim_start().starts_with("# ");
+            let content = if is_heading {
+                strip_leading_h1(content)
+            } else {
+                content
+            };
+            let mut out = String::new();
+            if is_heading {
+                out.push_str(head);
+                out.push('\n');
+            }
+            // Any further template scaffold lines (sections the template
+            // pre-fills below its heading) precede the caller's content.
+            if !scaffold_rest.trim().is_empty() {
+                if !out.is_empty() && !out.ends_with("\n\n") {
+                    out.push('\n');
+                }
+                out.push_str(scaffold_rest.trim_start_matches('\n'));
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push('\n');
+            } else if is_heading && !content.trim().is_empty() {
+                out.push('\n');
+            }
+            out.push_str(content);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out
+        }
+    }
+}
+
+/// Remove a first-line level-1 heading from `content` (used when the
+/// notebook template already supplies the title heading).
+fn strip_leading_h1(content: &str) -> &str {
+    let trimmed = content.trim_start_matches('\n');
+    match trimmed.find('\n') {
+        Some(idx) if trimmed[..idx].trim_start().starts_with("# ") => {
+            trimmed[idx + 1..].trim_start_matches('\n')
+        }
+        _ => content,
+    }
+}
+
+/// Merge tag names into a note body as `#hashtag`s, the placement
+/// hashtags-enabled notebooks use (see `hashtags = true` in the notebook
+/// config): existing hashtags are kept, missing ones are appended on a
+/// foot line. Tags already present as hashtags are not repeated.
+fn append_hashtags(body: &str, tags: &[String]) -> String {
+    if tags.is_empty() {
+        return body.to_string();
+    }
+    let mut missing: Vec<String> = Vec::new();
+    for tag in tags {
+        let needle = format!("#{}", tag);
+        if !body.contains(&needle) {
+            missing.push(needle);
+        }
+    }
+    if missing.is_empty() {
+        return body.to_string();
+    }
+    let mut out = body.trim_end_matches('\n').to_string();
+    out.push_str("\n\n");
+    out.push_str(&missing.join(" "));
+    out.push('\n');
+    out
+}
+
+/// Remove every `#tag` occurrence from a note body (used for the
+/// frontmatter-free tag-removal path, where tags live as hashtags).
+fn remove_hashtag(body: &str, tag: &str) -> String {
+    let needle = format!("#{}", tag);
+    let mut out = body.replace(&needle, "");
+    // Collapse the double spaces a mid-line removal can leave behind.
+    while out.contains("  ") {
+        out = out.replace("  ", " ");
+    }
+    out
+}
 
 impl ZkMcpServer {
     pub fn new(config: Config) -> Self {
@@ -786,7 +928,7 @@ impl ZkMcpServer {
 
     #[tool(
         name = "create_note",
-        description = "Create a new note with optional content and tags. Tags are processed through the normalization pipeline (lowercase, hyphen-separated) and validated against existing tags. Adds a new file; it never modifies an existing note.",
+        description = "Create a new note from the notebook's own zk template, with optional body content and tags. The template supplies the scaffold (frontmatter block where it defines one, the title heading); `content` is the body only, without frontmatter delimiters or a repeated title heading. Tags are processed through the normalization pipeline (lowercase, hyphen-separated) and validated against existing tags, then stored in the frontmatter where the template has one or as `#hashtag`s at the foot of the note where it does not. Adds a new file; it never modifies an existing note.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -824,7 +966,10 @@ impl ZkMcpServer {
             .await
             .map_err(|e| e.to_string())?;
 
-        // Write content and tags to the created file
+        // Write content and tags to the created file. The zk template the
+        // file was created from is the authority on structure: a template
+        // with a frontmatter block keeps that block (tags merge into it),
+        // a template without one never gains one (tags go in as hashtags).
         let abs_path = self.zk_runner.notebook_dir().join(&created_path);
         if params.content.is_some() || tag_result.is_some() {
             let raw = tokio::fs::read_to_string(&abs_path)
@@ -832,17 +977,19 @@ impl ZkMcpServer {
                 .map_err(|e| format!("Failed to read created note: {}", e))?;
 
             let parsed = frontmatter::parse_note(&raw);
-            let mut fm = parsed.frontmatter.unwrap_or_default();
+            let mut fm = parsed.frontmatter.clone().unwrap_or_default();
 
-            // zk new does not necessarily write a title into frontmatter;
-            // record the requested title so listings show it instead of
-            // the file slug.
-            if fm.title.is_none() {
+            // Only a template that already carries frontmatter records the
+            // requested title there; a heading-only template keeps the
+            // title in its heading, not in a synthesized block.
+            if parsed.frontmatter.is_some() && fm.title.is_none() {
                 fm.title = Some(params.title.clone());
             }
 
-            // Merge tags into frontmatter
-            if let Some(ref result) = tag_result {
+            // Merge tags into frontmatter only where the template has one.
+            if parsed.frontmatter.is_some()
+                && let Some(ref result) = tag_result
+            {
                 let mut tags = fm.tags.unwrap_or_default();
                 tags.extend(result.accepted.clone());
                 tags.extend(result.new_tags.clone());
@@ -850,50 +997,30 @@ impl ZkMcpServer {
                 fm.tags = Some(tags);
             }
 
-            // Rebuild frontmatter using serde_yaml to preserve extra fields and handle escaping
-            let mut fm_map = serde_yaml::Mapping::new();
-            if let Some(title) = &fm.title {
-                fm_map.insert(
-                    serde_yaml::Value::String("title".to_string()),
-                    serde_yaml::Value::String(title.clone()),
-                );
-            }
-            if let Some(created) = &fm.created {
-                fm_map.insert(
-                    serde_yaml::Value::String("created".to_string()),
-                    serde_yaml::Value::String(created.clone()),
-                );
-            }
-            if let Some(tags) = &fm.tags
-                && !tags.is_empty()
-            {
-                let tag_seq: Vec<serde_yaml::Value> = tags
-                    .iter()
-                    .map(|t| serde_yaml::Value::String(t.clone()))
-                    .collect();
-                fm_map.insert(
-                    serde_yaml::Value::String("tags".to_string()),
-                    serde_yaml::Value::Sequence(tag_seq),
-                );
-            }
-            // Preserve extra fields from the original frontmatter
-            for (key, value) in &fm.extra {
-                fm_map.insert(serde_yaml::Value::String(key.clone()), value.clone());
-            }
+            let body_source = match &params.content {
+                Some(content) => splice_content(&raw, content),
+                None => raw.clone(),
+            };
 
-            let yaml_str = serde_yaml::to_string(&fm_map)
-                .map_err(|e| format!("Failed to serialize frontmatter: {}", e))?;
-            let mut output = format!("---\n{}---\n", yaml_str);
-            if let Some(content) = &params.content {
-                output.push('\n');
-                output.push_str(content);
-                if !content.ends_with('\n') {
-                    output.push('\n');
+            let output = if parsed.frontmatter.is_some() {
+                // Rebuild the block preserving extra fields; the body is
+                // already spliced (or the template's own body when no
+                // content was given).
+                let reparsed = frontmatter::parse_note(&body_source);
+                let block = frontmatter::render(&fm);
+                frontmatter::assemble(&block, &reparsed.content)
+            } else {
+                // No frontmatter in the template: keep the file exactly as
+                // rendered/spliced, and place tags as hashtags.
+                let mut out = body_source;
+                if let Some(ref result) = tag_result {
+                    let mut merged: Vec<String> = result.accepted.clone();
+                    merged.extend(result.new_tags.clone());
+                    merged.dedup();
+                    out = append_hashtags(&out, &merged);
                 }
-            } else if !parsed.content.is_empty() {
-                output.push('\n');
-                output.push_str(&parsed.content);
-            }
+                out
+            };
 
             tokio::fs::write(&abs_path, &output)
                 .await
@@ -1259,7 +1386,7 @@ impl ZkMcpServer {
 
     #[tool(
         name = "update_note",
-        description = "Update an existing note's content. By default, preserves the YAML frontmatter and replaces only the body. Set preserve_frontmatter to false to overwrite the entire file. Destructive: the previous body or file is replaced, not kept.",
+        description = "Update an existing note's body. By default, any YAML frontmatter the note already has is kept unchanged and only the body is replaced; a note without frontmatter stays without one. Set preserve_frontmatter to false to overwrite the entire file with the content as given. Destructive: the previous body or file is replaced, not kept.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1282,49 +1409,32 @@ impl ZkMcpServer {
             let parsed = frontmatter::parse_note(&raw);
 
             if let Some(fm) = &parsed.frontmatter {
-                // Rebuild frontmatter YAML
-                let mut fm_map = serde_yaml::Mapping::new();
-                if let Some(title) = &fm.title {
-                    fm_map.insert(
-                        serde_yaml::Value::String("title".to_string()),
-                        serde_yaml::Value::String(title.clone()),
-                    );
+                // Keep the note's own frontmatter block; replace only the body.
+                let block = frontmatter::render(fm);
+                if params.content.is_empty() {
+                    block
+                } else {
+                    frontmatter::assemble(&block, &params.content)
                 }
-                if let Some(created) = &fm.created {
-                    fm_map.insert(
-                        serde_yaml::Value::String("created".to_string()),
-                        serde_yaml::Value::String(created.clone()),
-                    );
-                }
-                if let Some(tags) = &fm.tags
-                    && !tags.is_empty()
-                {
-                    let tag_seq: Vec<serde_yaml::Value> = tags
-                        .iter()
-                        .map(|t| serde_yaml::Value::String(t.clone()))
-                        .collect();
-                    fm_map.insert(
-                        serde_yaml::Value::String("tags".to_string()),
-                        serde_yaml::Value::Sequence(tag_seq),
-                    );
-                }
-                for (key, value) in &fm.extra {
-                    fm_map.insert(serde_yaml::Value::String(key.clone()), value.clone());
-                }
-
-                let yaml_str = serde_yaml::to_string(&fm_map)
-                    .map_err(|e| format!("Failed to serialize frontmatter: {}", e))?;
-                let mut out = format!("---\n{}---\n", yaml_str);
-                if !params.content.is_empty() {
+            } else if let Some(heading) = frontmatter::heading_title(&parsed.content) {
+                // Frontmatter-free notes carry the title as the opening
+                // heading (the zk template renders it). Keep that heading
+                // and replace only what follows it, so an update does not
+                // strip the note's title. A duplicate H1 in the new
+                // content is dropped.
+                let mut out = format!("# {}\n", heading);
+                let body = strip_leading_h1(&params.content);
+                if !body.trim().is_empty() {
                     out.push('\n');
-                    out.push_str(&params.content);
-                    if !params.content.ends_with('\n') {
-                        out.push('\n');
-                    }
+                    out.push_str(body);
+                }
+                if !out.ends_with('\n') {
+                    out.push('\n');
                 }
                 out
             } else {
-                // No frontmatter in original — just write the new content
+                // No frontmatter and no leading heading — just write the
+                // new content.
                 let mut out = params.content.clone();
                 if !out.ends_with('\n') {
                     out.push('\n');
@@ -1398,7 +1508,7 @@ impl ZkMcpServer {
 
     #[tool(
         name = "update_frontmatter",
-        description = "Atomically update a note's YAML frontmatter. Supports setting/deleting fields and adding/removing tags. Tags are processed through the normalization pipeline. The note body is preserved. Destructive: set and delete replace or remove existing frontmatter fields.",
+        description = "Atomically update a note's YAML frontmatter (set/delete fields, add/remove tags through the normalization pipeline); the note body is preserved. On a note that has no frontmatter block, no block is ever created: add_tags/remove_tags instead add or remove `#hashtag`s at the foot of the note, and set/delete fields are ignored. Destructive: set and delete replace or remove existing frontmatter fields.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1417,7 +1527,7 @@ impl ZkMcpServer {
             .await
             .map_err(|e| format!("Failed to read note: {}", e))?;
         let parsed = frontmatter::parse_note(&raw);
-        let mut fm = parsed.frontmatter.unwrap_or_default();
+        let mut fm = parsed.frontmatter.clone().unwrap_or_default();
 
         // Process add_tags through TagPipeline
         let tag_result = if let Some(ref add_tags) = params.add_tags {
@@ -1487,46 +1597,30 @@ impl ZkMcpServer {
             }
         }
 
-        // Rebuild frontmatter
-        let mut fm_map = serde_yaml::Mapping::new();
-        if let Some(title) = &fm.title {
-            fm_map.insert(
-                serde_yaml::Value::String("title".to_string()),
-                serde_yaml::Value::String(title.clone()),
-            );
-        }
-        if let Some(created) = &fm.created {
-            fm_map.insert(
-                serde_yaml::Value::String("created".to_string()),
-                serde_yaml::Value::String(created.clone()),
-            );
-        }
-        if let Some(tags) = &fm.tags
-            && !tags.is_empty()
-        {
-            let tag_seq: Vec<serde_yaml::Value> = tags
-                .iter()
-                .map(|t| serde_yaml::Value::String(t.clone()))
-                .collect();
-            fm_map.insert(
-                serde_yaml::Value::String("tags".to_string()),
-                serde_yaml::Value::Sequence(tag_seq),
-            );
-        }
-        for (key, value) in &fm.extra {
-            fm_map.insert(serde_yaml::Value::String(key.clone()), value.clone());
-        }
-
-        let yaml_str = serde_yaml::to_string(&fm_map)
-            .map_err(|e| format!("Failed to serialize frontmatter: {}", e))?;
-        let mut output = format!("---\n{}---\n", yaml_str);
-        if !parsed.content.is_empty() {
-            output.push('\n');
-            output.push_str(&parsed.content);
-            if !parsed.content.ends_with('\n') {
-                output.push('\n');
+        // Rebuild: keep the note's own structure. A note with no
+        // frontmatter stays without one — only the tag foot-line changes.
+        let output = if parsed.frontmatter.is_some() {
+            let block = frontmatter::render(&fm);
+            frontmatter::assemble(&block, &parsed.content)
+        } else {
+            let mut out = parsed.content.clone();
+            if let Some(ref result) = tag_result {
+                let mut merged: Vec<String> = fm.tags.clone().unwrap_or_default();
+                merged.extend(result.accepted.clone());
+                merged.extend(result.new_tags.clone());
+                merged.dedup();
+                out = append_hashtags(&out, &merged);
             }
-        }
+            if let Some(ref remove) = params.remove_tags {
+                for tag in remove {
+                    out = remove_hashtag(&out, tag);
+                }
+            }
+            if !out.ends_with('\n') && !out.is_empty() {
+                out.push('\n');
+            }
+            out
+        };
 
         tokio::fs::write(&canonical, &output)
             .await
@@ -1812,11 +1906,13 @@ impl ZkMcpServer {
             .map_err(|e| format!("Failed to read note: {}", e))?;
         let parsed = frontmatter::parse_note(&raw);
 
-        // Extract keywords from title + tags + content
+        // Extract keywords from title + tags + content. Frontmatter-free
+        // notes carry their title as the opening heading.
         let title = parsed
             .frontmatter
             .as_ref()
             .and_then(|f| f.title.clone())
+            .or_else(|| frontmatter::heading_title(&parsed.content).map(String::from))
             .unwrap_or_default();
         let tags = parsed
             .frontmatter
@@ -1937,6 +2033,7 @@ impl ZkMcpServer {
                 .frontmatter
                 .as_ref()
                 .and_then(|f| f.title.clone())
+                .or_else(|| frontmatter::heading_title(&parsed.content).map(String::from))
                 .unwrap_or_default();
             let tags = parsed
                 .frontmatter
@@ -2273,17 +2370,16 @@ impl ZkMcpServer {
             .await
             .map_err(|e| format!("Failed to read created note: {}", e))?;
         let parsed_fm = frontmatter::parse_note(&raw);
-        let mut fm = parsed_fm.frontmatter.unwrap_or_default();
+        let mut fm = parsed_fm.frontmatter.clone().unwrap_or_default();
 
-        // zk new does not necessarily write a title into frontmatter;
-        // record the requested title so listings show it instead of
-        // the file slug.
-        if fm.title.is_none() {
+        // Same template authority as create_note: record the title and
+        // merge tags into frontmatter only where the template has one.
+        if parsed_fm.frontmatter.is_some() && fm.title.is_none() {
             fm.title = Some(params.title.clone());
         }
-
-        // Merge tags
-        if let Some(ref result) = tag_result {
+        if parsed_fm.frontmatter.is_some()
+            && let Some(ref result) = tag_result
+        {
             let mut tags = fm.tags.unwrap_or_default();
             tags.extend(result.accepted.clone());
             tags.extend(result.new_tags.clone());
@@ -2291,46 +2387,21 @@ impl ZkMcpServer {
             fm.tags = Some(tags);
         }
 
-        // Rebuild frontmatter + content
-        let mut fm_map = serde_yaml::Mapping::new();
-        if let Some(title) = &fm.title {
-            fm_map.insert(
-                serde_yaml::Value::String("title".to_string()),
-                serde_yaml::Value::String(title.clone()),
-            );
-        }
-        if let Some(created) = &fm.created {
-            fm_map.insert(
-                serde_yaml::Value::String("created".to_string()),
-                serde_yaml::Value::String(created.clone()),
-            );
-        }
-        if let Some(tags) = &fm.tags
-            && !tags.is_empty()
-        {
-            let tag_seq: Vec<serde_yaml::Value> = tags
-                .iter()
-                .map(|t| serde_yaml::Value::String(t.clone()))
-                .collect();
-            fm_map.insert(
-                serde_yaml::Value::String("tags".to_string()),
-                serde_yaml::Value::Sequence(tag_seq),
-            );
-        }
-        for (key, value) in &fm.extra {
-            fm_map.insert(serde_yaml::Value::String(key.clone()), value.clone());
-        }
-
-        let yaml_str = serde_yaml::to_string(&fm_map)
-            .map_err(|e| format!("Failed to serialize frontmatter: {}", e))?;
-        let mut output = format!("---\n{}---\n", yaml_str);
-        if !params.content.is_empty() {
-            output.push('\n');
-            output.push_str(&params.content);
-            if !params.content.ends_with('\n') {
-                output.push('\n');
+        let body_source = splice_content(&raw, &params.content);
+        let output = if parsed_fm.frontmatter.is_some() {
+            let reparsed = frontmatter::parse_note(&body_source);
+            let block = frontmatter::render(&fm);
+            frontmatter::assemble(&block, &reparsed.content)
+        } else {
+            let mut out = body_source;
+            if let Some(ref result) = tag_result {
+                let mut merged: Vec<String> = result.accepted.clone();
+                merged.extend(result.new_tags.clone());
+                merged.dedup();
+                out = append_hashtags(&out, &merged);
             }
-        }
+            out
+        };
 
         tokio::fs::write(&abs_path, &output)
             .await

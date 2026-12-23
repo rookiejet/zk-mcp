@@ -108,12 +108,12 @@ Priority: CLI args > environment variables > config file > defaults.
 | Tool | Description |
 |------|-------------|
 | `search_notes` | Full-text search with FTS syntax, tag and date filtering |
-| `read_note` | Read note content with frontmatter and optional backlinks |
+| `read_note` | Read note content (with parsed frontmatter where the note has one) and optional backlinks |
 | `list_notes` | List notes with filters (path, tag, date, orphan status) |
 | `list_tags` | List all tags with usage counts |
 | `get_recent_notes` | Get notes from a time period (today, this week, etc.) |
 | `get_backlinks` | Explore incoming and outgoing links for a note |
-| `create_note` | Create a new note with automatic tag normalization |
+| `create_note` | Create a new note from the notebook's zk template, with automatic tag normalization |
 | `append_note` | Append content to an existing note |
 | `notebook_health` | Check for stubs, orphans, and tagless notes |
 | `tag_stats` | Tag statistics with co-occurrence analysis |
@@ -147,6 +147,28 @@ Priority: CLI args > environment variables > config file > defaults.
 |-----|-------------|
 | `zk://tags/{tag_name}` | Notes with a specific tag |
 | `zk://note/{path}` | Content of a specific note |
+
+## Note structure
+
+Note structure follows the notebook's own zk template, not a fixed
+frontmatter format. `create_note` runs `zk new`, which renders the
+template configured in the notebook's `.zk/config.toml` (for example a
+`# {{title}}` heading), and splices the given body content into the body
+region the template leaves. The template is the authority:
+
+- A template that opens with a YAML frontmatter block keeps that block;
+  the requested title and the processed tags are recorded there.
+- A template without frontmatter never gains one. The title lives in the
+  template's heading, and tags are appended as `#hashtag`s at the foot of
+  the note (the placement hashtags-enabled notebooks use).
+- `update_note` replaces only the body, preserving any frontmatter the
+  note already has. `update_frontmatter` edits an existing block in
+  place and, on a frontmatter-free note, adds/removes `#hashtag`s
+  instead of creating a block.
+
+`content` for `create_note`/`smart_create_note` is therefore the note
+body only: no frontmatter delimiters and no repeated title heading (a
+leading H1 is dropped where the template already supplies one).
 
 ## Tag Pipeline
 

@@ -57,8 +57,8 @@ Enable Claude to do the following naturally:
 | async runtime | `tokio` | rmcp dependency |
 | CLI execution | `tokio::process::Command` | asynchronous zk command execution |
 | FS operations | `tokio::fs` | note read/write |
-| Serialization | `serde` / `serde_json` | JSON-RPC, frontmatter parsing |
-| Fuzzy match | `strsim` | Jaro-Winkler, Levenshtein |
+| Serialization | `serde` / `serde_json` / `serde_yaml` | JSON-RPC, frontmatter parsing |
+| Fuzzy match | `strsim` | Jaro-Winkler |
 | Configuration | `toml` | config.toml parsing |
 | Error handling | `anyhow` / `thiserror` | |
 
@@ -68,19 +68,24 @@ Enable Claude to do the following naturally:
 [package]
 name = "zk-mcp"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
+license = "GPL-3.0-only"
 
 [dependencies]
-rmcp = { version = "0.16", features = ["server", "transport-io"] }
+rmcp = { version = "1", features = ["server", "macros", "transport-io"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
 schemars = "1"
 anyhow = "1"
 thiserror = "2"
-chrono = { version = "0.4", features = ["serde"] }
 strsim = "0.11"
 toml = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+futures = "0.3.32"
 ```
 
 ---
@@ -93,7 +98,7 @@ toml = "0.8"
 
 ```
 Input: query (FTS syntax), tag?, created_after?, created_before?, limit?, sort?
-Implementation: zk list --match "{query}" --tag "{tag}" --format json --limit {limit}
+Implementation: zk list --match "{query}" --tag "{tag}" --format jsonl --limit {limit}
 ```
 
 #### 2. `read_note` — read note body
@@ -111,7 +116,7 @@ Returning backlinks lets Claude understand the note's network structure.
 
 ```
 Input: path?, tag?, created_after?, created_before?, sort?, limit?, orphan?
-Implementation: zk list --format json {options}
+Implementation: zk list --format jsonl {options}
 ```
 
 #### 4. `list_tags` — tag list
@@ -126,10 +131,14 @@ Implementation: zk tag list --format json --sort {sort}
 #### 5. `create_note` — create a new note (with tag pipeline)
 
 ```
-Input: title, content, tags?, group?
+Input: title, content?, tags?, group?
 Processing: tags → TagPipeline (normalization → alias → validation)
       → zk new --title "{title}" --group {group}
-      → write body with tokio::fs::write
+      → splice content into the rendered template's body region (template
+        authority: a frontmatter block is kept only where the template
+        defines one; tags go into that block, or as `#hashtag`s at the
+        foot of the note where it does not)
+      → write with tokio::fs::write
 Output: {
     created_path,
     tags: { accepted, needs_review, new_tags, transformations }
@@ -146,7 +155,7 @@ Implementation: tokio::fs::OpenOptions (append)
 #### 7. `get_recent_notes` — recent notes
 
 ```
-Input: period? ("today", "last 3 days", "this week"), limit?
+Input: period? ("today", "last 3 days", "this week", "this month"; default "this week"), limit?
 Implementation: zk list --created-after "{period}" --sort created- --limit {limit}
 ```
 
@@ -157,6 +166,9 @@ Input: path, content, preserve_frontmatter? (default: true)
 Implementation:
   preserve_frontmatter=true:
     read existing file → parse frontmatter → keep frontmatter, replace body only
+    (frontmatter-free notes keep their opening title heading, which holds
+    the title where the template renders one; a duplicate H1 in the new
+    content is dropped)
   preserve_frontmatter=false:
     overwrite the whole file with content
 Output: { path, bytes_written }
@@ -189,11 +201,15 @@ Input: path, set? (key-value map), delete? (key array), add_tags? (array), remov
 Implementation:
   1. validate the path with validate_note_path
   2. read existing file → parse frontmatter
-  3. set: add/overwrite the specified keys' values
-  4. delete: remove the specified keys
-  5. add_tags: add tags through the TagPipeline
-  6. remove_tags: remove the specified tags
-  7. rebuild frontmatter and write it back (body preserved)
+  3. set: add/overwrite the specified keys' values (frontmatter notes only;
+     on a frontmatter-free note these fields are ignored)
+  4. delete: remove the specified keys (frontmatter notes only)
+  5. add_tags: add tags through the TagPipeline (into the frontmatter tag
+     list, or as `#hashtag`s at the foot of a frontmatter-free note)
+  6. remove_tags: remove the specified tags (from frontmatter, or as
+     `#tag` text where the note has none)
+  7. rebuild frontmatter and write it back (body preserved); a note with
+     no frontmatter never gains one
 Output: { path, frontmatter (updated), tag_pipeline_result? }
 ```
 
@@ -314,13 +330,14 @@ Visualize knowledge growth trends.
 #### 19. `smart_create_note` — smart note creation
 
 ```
-Input: title, content, group?, tags?, template_type?,
+Input: title, content, group?, tags?,
       auto_tag? (default: true), find_related? (default: true), check_duplicates? (default: true)
 Implementation:
   1. check_duplicates → duplicate check by title (equivalent to find_duplicates)
   2. auto_tag → match existing tags against body + title and suggest candidates
   3. tags → normalize with the TagPipeline
-  4. create the note with zk new + frontmatter + content
+  4. create the note with zk new; splice content into the rendered template
+     (frontmatter kept only where the template defines one, as in create_note)
   5. find_related → search for related notes + link candidates
 Output: {
     created_path,
@@ -342,9 +359,11 @@ Input: path
 Implementation: zk list --link-to "{path}" (incoming links)
       + zk list --linked-by "{path}" (outgoing links)
 Output: {
-    linked_from: [{ path, title, context_snippet }],
-    links_to: [{ path, title }],
-    related_count: N
+    path,
+    incoming: [{ path, title, created, modified, word_count, tags, snippet }],
+    outgoing: [{ path, title, created, modified, word_count, tags, snippet }],
+    incoming_count: N,
+    outgoing_count: N
   }
 ```
 
@@ -353,33 +372,29 @@ Provided as an independent tool for detailed link-graph analysis, in addition to
 #### 9. `notebook_health` — notebook health check
 
 ```
-Input: checks? (stubs | orphans | tagless | broken_links)
+Input: checks? (stubs | orphans | tagless; default: all), limit? (default: 20)
 Implementation:
-  stubs:    zk list --format '{{word-count}}\t{{path}}' | filter < 50 words
+  stubs:    list notes sorted by word count, keep those under the configured threshold
   orphans:  zk list --orphan
-  tagless:  zk list --tagless
-  broken:   detect notes whose links point to nonexistent targets with zk list
+  tagless:  keep listed notes whose tags are empty
 Output: {
-    stubs: [{ path, title, word_count }],
-    orphans: [{ path, title, created }],
-    tagless: [{ path, title }],
-    broken_links: [{ source, target }]
+    stubs?:   [{ path, title, created, modified, word_count, tags, snippet }],
+    orphans?: [{ path, title, created, modified, word_count, tags, snippet }],
+    tagless?: [{ path, title, created, modified, word_count, tags, snippet }]
   }
 ```
 
 #### 10. `tag_stats` — tag statistics and knowledge map
 
 ```
-Input: period?, top_n?
+Input: top_n? (default: 20)
 Implementation:
   - per-tag counts with zk tag list
-  - chronological aggregation per tag with zk list --tag "{tag}" --format json
-  - tag co-occurrence: count tag pairs within the same note
+  - tag co-occurrence: count tag pairs within the same note (all listed notes)
 Output: {
     total_notes: N,
     total_tags: N,
     top_tags: [{ tag, count }],
-    recent_trend: [{ tag, count, period }],
     co_occurrence: [{ tag_a, tag_b, count }]
   }
 ```
@@ -387,10 +402,10 @@ Output: {
 #### 11. `find_related_context` — project context search
 
 ```
-Input: keywords[] (project names, dependency names, technology names, etc.)
+Input: keywords[] (project names, dependency names, technology names, etc.), limit? (default: 10)
 Implementation: pass keywords with OR to zk list --match
-      + score results (matching keyword count × note recency)
-Output: [{ path, title, relevance_score, matching_keywords, snippet }]
+      + score results by matching keyword count against title, snippet, and tags
+Output: [{ path, title, created, relevance_score, matching_keywords, snippet }]
 ```
 
 Intended to be called with keywords automatically extracted from package names
@@ -433,7 +448,6 @@ bitwig-studio = "bitwig"
 ### Validator (fuzzy matching)
 
 - Main judgment with Jaro-Winkler (threshold 0.85)
-- Typo detection assistance with Levenshtein
 - Parent-existence check for hierarchical tags, depth limit (max 3)
 - Result: `accepted` / `needs_review` (with candidates) / `new_tag` (warning)
 
@@ -518,6 +532,11 @@ default_limit = 20
 max_content_length = 10000
 # Automatically fetch backlinks in read_note
 auto_backlinks = true
+# Offer the write tools; false makes the server read-only (--read-only, ZK_ALLOW_WRITES)
+allow_writes = true
+# Offer the destructive write tools (update/delete/update_frontmatter/move);
+# when unset it follows allow_writes (--disable-destructive, ZK_ALLOW_DESTRUCTIVE)
+# allow_destructive = true
 
 [tags]
 # Normalization rules
@@ -542,15 +561,8 @@ bitwig-studio = "bitwig"
 [health]
 # Minimum word count for stub detection
 stub_threshold_words = 50
-# Health check cache lifetime in seconds
-cache_ttl_secs = 300
-
-[context]
-# Default keywords for find_related_context
-# (automatically added when integrating with Claude Code)
-default_keywords = []
-# Maximum number of related notes to return
-max_related_notes = 10
+# Maximum number of notes scanned by health/tag statistics
+max_notes_scan = 5000
 ```
 
 ---
@@ -593,7 +605,7 @@ Access the knowledge base through zk-mcp.
 
 ### Note structure
 - Path: journal/YYYY/MM/DD/HHMM.md
-- Format: YAML frontmatter + Markdown
+- Format: follows the notebook's zk template (frontmatter only where the template defines one)
 - Tags: lowercase, hyphen-separated, slash hierarchy (dev/rust)
 
 ### Notes
@@ -618,20 +630,9 @@ Access the knowledge base through zk-mcp.
 
 ## zk list output format
 
-Because zk does not support JSON output, use a custom format:
-
-```bash
-# For search results
-zk list --quiet --format '{"path":"{{path}}","title":"{{title}}","tags":"{{tags}}","created":"{{created}}","modified":"{{modified}}","word_count":{{word-count}}}' --delimiter '\n'
-
-# For backlinks
-zk list --link-to "{path}" --quiet --format '{"path":"{{path}}","title":"{{title}}"}' --delimiter '\n'
-
-# For health checks
-zk list --quiet --format '{{word-count}}\t{{path}}\t{{title}}' --delimiter '\n'
-```
-
-Parse line by line on the Rust side and deserialize into structs.
+zk list output is requested as JSONL (`--format jsonl --quiet --no-pager`),
+one JSON object per line, and parsed line by line on the Rust side into
+structs. The same fields back search, listing, backlinks, and health scans.
 
 ---
 
@@ -642,47 +643,36 @@ zk-mcp/
 ├── Cargo.toml
 ├── src/
 │   ├── main.rs              # entry point, CLI arguments, server startup
-│   ├── server.rs            # MCP ServerHandler implementation
-│   │
-│   ├── tools/
-│   │   ├── mod.rs           # Tool registration
-│   │   ├── search.rs        # search_notes
-│   │   ├── read.rs          # read_note (with backlinks)
-│   │   ├── list.rs          # list_notes, get_recent_notes
-│   │   ├── tags.rs          # list_tags
-│   │   ├── create.rs        # create_note (tag pipeline integration)
-│   │   ├── append.rs        # append_note
-│   │   ├── backlinks.rs     # get_backlinks
-│   │   ├── health.rs        # notebook_health
-│   │   ├── stats.rs         # tag_stats
-│   │   └── context.rs       # find_related_context
-│   │
-│   ├── tags/
-│   │   ├── mod.rs           # TagPipeline (integration)
-│   │   ├── normalizer.rs    # normalization rules
-│   │   ├── alias.rs         # alias map
-│   │   └── validator.rs     # validation + fuzzy matching
-│   │
-│   ├── resources/
-│   │   ├── mod.rs           # Resource registration
-│   │   └── handlers.rs      # zk:// URI handlers
-│   │
-│   ├── prompts/
-│   │   ├── mod.rs           # Prompt registration
-│   │   ├── daily_review.rs
-│   │   ├── knowledge_lookup.rs
-│   │   ├── note_from_conversation.rs
-│   │   ├── weekly_retrospective.rs
-│   │   └── project_context.rs
-│   │
+│   ├── server.rs            # MCP ServerHandler, all tools/resources/prompts
+│   ├── access.rs            # read-only / destructive tool scoping
+│   ├── error.rs             # error types
 │   ├── zk_runner.rs         # zk CLI wrapper
 │   ├── config.rs            # Configuration file parsing
-│   └── frontmatter.rs       # YAML frontmatter parser
-│
-├── config/
-│   └── default.toml         # default configuration
+│   ├── frontmatter.rs       # YAML frontmatter parser/renderer
+│   └── tags/
+│       ├── mod.rs           # TagPipeline (integration)
+│       ├── normalizer.rs    # normalization rules
+│       ├── alias.rs         # alias map
+│       └── validator.rs     # validation + fuzzy matching
 └── README.md
 ```
+
+---
+
+## Access modes
+
+Every tool carries MCP annotations, and two flags scope which tools a
+launch offers (config equivalents `allow_writes` / `allow_destructive`
+under `[general]`, environment forms `ZK_ALLOW_WRITES` /
+`ZK_ALLOW_DESTRUCTIVE`):
+
+| Flag | Effect |
+|---|---|
+| `--read-only` | No write tools are offered (`create_note`, `append_note`, `update_note`, `delete_note`, `update_frontmatter`, `move_note`, `smart_create_note` are removed). |
+| `--disable-destructive` | Keeps the additive writers (`create_note`, `append_note`, `smart_create_note`) but removes the ones that overwrite or remove existing notes (`update_note`, `delete_note`, `update_frontmatter`, `move_note`). |
+
+The classification lives in one place (`WRITE_TOOLS` / `DESTRUCTIVE_TOOLS`
+in `src/access.rs`); a tool that is not offered cannot be called.
 
 ---
 
@@ -715,7 +705,7 @@ zk-mcp/
 - [ ] **Tools**:
   - [ ] `create_note` (TagPipeline integration)
   - [ ] `append_note`
-  - [ ] `update_note` (with frontmatter-preserving option)
+  - [ ] `update_note` (with frontmatter/title-heading-preserving option)
   - [ ] `delete_note` (backlink warning + mandatory confirm)
   - [ ] `list_notes` (filtered list)
   - [ ] `get_recent_notes`
@@ -727,8 +717,8 @@ zk-mcp/
 **Goal**: knowledge-structure analysis and maintenance
 
 - [ ] **Tools**:
-  - [ ] `notebook_health` (stubs, orphans, tagless, broken_links)
-  - [ ] `tag_stats` (statistics, trends, co-occurrence analysis)
+  - [ ] `notebook_health` (stubs, orphans, tagless)
+  - [ ] `tag_stats` (statistics, co-occurrence analysis)
   - [ ] `find_related_context` (keyword-based related note search)
 - [ ] **Resources**:
   - [ ] `zk://tags`, `zk://tags/{name}`

@@ -117,7 +117,7 @@ zk-mcp を通じてナレッジベースにアクセスできます。
 
 ### ノート構造
 - パス: journal/YYYY/MM/DD/HHMM.md
-- フォーマット: YAML frontmatter + Markdown
+- フォーマット: ノートブックの zk テンプレートに従う（frontmatter はテンプレートが定義する場合のみ）
 - タグ: 小文字、ハイフン区切り、スラッシュ階層 (dev/rust)
 
 ### 注意
