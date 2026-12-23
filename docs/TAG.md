@@ -1,69 +1,70 @@
-# タグバリデーション・正規化モジュール設計
+# Tag Validation and Normalization Module Design
 
-## 概要
+## Overview
 
-`zk-mcp` のタグ処理パイプライン。ノート作成・更新時にタグを自動正規化し、
-既存タグとの不一致をバリデーションで検出する。
+The `zk-mcp` tag processing pipeline. When notes are created or updated,
+tags are automatically normalized, and mismatches with existing tags are
+detected through validation.
 
-## タグ処理パイプライン
+## Tag processing pipeline
 
 ```
-入力タグ
+Input tags
   │
   ▼
-┌─────────────┐
-│ 1. 正規化    │  ルールベースの自動変換
-│  Normalizer  │  (大文字→小文字, スペース→ハイフン, etc.)
-└──────┬──────┘
-       │
-       ▼
-┌─────────────┐
-│ 2. エイリアス │  既知の表記揺れを正規名に統一
-│  Alias Map   │  (typescript → ts, csharp → c-sharp, etc.)
-└──────┬──────┘
-       │
-       ▼
-┌─────────────┐
-│ 3. バリデーション │  既存タグとの照合
-│  Validator       │  → 一致: OK
-└──────┬──────┘   → 不一致: ファジーマッチで候補提示
-       │           → 新規: 警告付きで許可
-       ▼
-  正規化済みタグ + warnings
+┌──────────────┐
+│ 1. Normalization │  Rule-based automatic conversion
+│  Normalizer      │  (uppercase → lowercase, spaces → hyphens, etc.)
+└───────┬──────┘
+        │
+        ▼
+┌──────────────┐
+│ 2. Alias        │  Unify known spelling variants to the canonical name
+│  Alias Map       │  (typescript → ts, csharp → c-sharp, etc.)
+└───────┬──────┘
+        │
+        ▼
+┌──────────────┐
+│ 3. Validation   │  Match against existing tags
+│  Validator       │  → match: OK
+└───────┬──────┘   → mismatch: present candidates via fuzzy matching
+        │           → new: allow with a warning
+        ▼
+  Normalized tags + warnings
 ```
 
-## 1. Normalizer (正規化ルール)
+## 1. Normalizer (normalization rules)
 
-設定ファイルで有効/無効を切り替え可能。デフォルト全有効。
+Can be toggled on/off in the configuration file. All enabled by default.
 
 ```rust
-/// タグ正規化ルール
+/// Tag normalization rules
 pub struct TagNormalizer {
     rules: Vec<NormalizationRule>,
 }
 
 #[derive(Debug, Clone)]
 pub enum NormalizationRule {
-    /// 全て小文字に変換: "TypeScript" → "typescript"
+    /// Convert everything to lowercase: "TypeScript" → "typescript"
     Lowercase,
 
-    /// スペース・アンダースコアをハイフンに: "audio plugin" → "audio-plugin"
+    /// Spaces and underscores to hyphens: "audio plugin" → "audio-plugin"
     HyphenSeparator,
 
-    /// 連続ハイフンを1つに: "audio--plugin" → "audio-plugin"
+    /// Collapse consecutive hyphens into one: "audio--plugin" → "audio-plugin"
     CollapseHyphens,
 
-    /// 前後の空白・ハイフン除去: "-rust-" → "rust"
+    /// Remove leading/trailing whitespace and hyphens: "-rust-" → "rust"
     TrimDelimiters,
 
-    /// スラッシュ階層の正規化: "dev//rust/" → "dev/rust"
+    /// Normalize slash hierarchies: "dev//rust/" → "dev/rust"
     NormalizeHierarchy,
 }
 ```
 
-**変換例:**
+**Conversion examples:**
 
-| 入力 | 正規化後 | 適用ルール |
+| Input | After normalization | Rules applied |
 |------|---------|-----------|
 | `TypeScript` | `typescript` | Lowercase |
 | `audio plugin` | `audio-plugin` | HyphenSeparator |
@@ -72,16 +73,16 @@ pub enum NormalizationRule {
 | `--mcp--` | `mcp` | CollapseHyphens + TrimDelimiters |
 | `DEV/Rust` | `dev/rust` | Lowercase + NormalizeHierarchy |
 
-## 2. Alias Map (表記揺れ統一)
+## 2. Alias Map (unifying spelling variants)
 
-よくある表記揺れを正規タグに自動変換するマッピング。
-設定ファイルでユーザーが自由に追加・編集できる。
+A mapping that automatically converts common spelling variants to canonical
+tags. Users can freely add to and edit it in the configuration file.
 
 ```toml
 # ~/.config/zk-mcp/config.toml
 
 [tags.aliases]
-# 言語名の表記揺れ
+# Spelling variants of language names
 typescript = "ts"
 javascript = "js"
 csharp = "c-sharp"
@@ -90,12 +91,12 @@ golang = "go"
 cplusplus = "cpp"
 "c++" = "cpp"
 
-# ツール名
+# Tool names
 neovim = "nvim"
 "visual-studio-code" = "vscode"
 bitwig-studio = "bitwig"
 
-# 概念の統一
+# Unifying concepts
 "machine-learning" = "ml"
 "artificial-intelligence" = "ai"
 ```
@@ -115,62 +116,63 @@ impl AliasMap {
 }
 ```
 
-**重要な設計判断**: エイリアスは正規化の**後**に適用する。
-`"TypeScript"` → (正規化) → `"typescript"` → (エイリアス) → `"ts"`
+**Important design decision**: aliases are applied **after** normalization.
+`"TypeScript"` → (normalization) → `"typescript"` → (alias) → `"ts"`
 
-## 3. Validator (バリデーション)
+## 3. Validator (validation)
 
-既存タグ一覧と照合し、結果を3つに分類する。
+Matches against the existing tag list and classifies the result into three
+categories.
 
 ```rust
 use strsim::jaro_winkler;
 
 pub struct TagValidator {
-    /// zk tag list から取得した既存タグ一覧
+    /// Existing tag list obtained from zk tag list
     existing_tags: Vec<String>,
-    /// ファジーマッチの閾値 (0.0 - 1.0)
-    similarity_threshold: f64,  // デフォルト: 0.85
+    /// Fuzzy-match threshold (0.0 - 1.0)
+    similarity_threshold: f64,  // default: 0.85
 }
 
 #[derive(Debug)]
 pub enum TagValidation {
-    /// 既存タグに完全一致
+    /// Exact match with an existing tag
     Valid(String),
 
-    /// 一致しないが類似タグあり → 候補を提示
+    /// No match, but similar tags exist → present candidates
     SimilarFound {
         input: String,
         candidates: Vec<TagCandidate>,
     },
 
-    /// 完全に新規のタグ → 警告付きで許可
+    /// Completely new tag → allow with a warning
     NewTag(String),
 }
 
 #[derive(Debug)]
 pub struct TagCandidate {
     pub tag: String,
-    pub score: f64,     // Jaro-Winkler 類似度
-    pub note_count: u32, // そのタグの使用回数
+    pub score: f64,     // Jaro-Winkler similarity
+    pub note_count: u32, // Number of uses of that tag
 }
 ```
 
-**ファジーマッチのアルゴリズム選定:**
+**Fuzzy-match algorithm selection:**
 
-| アルゴリズム | 用途 | 理由 |
+| Algorithm | Use | Rationale |
 |---|---|---|
-| Jaro-Winkler | メイン判定 | 先頭一致を重視。タグは接頭辞が重要 (`dev/rust` vs `dev/ruby`) |
-| レーベンシュタイン | 補助 (タイポ検出) | 1-2文字の挿入・削除・置換に強い (`rustts` → `rust`) |
+| Jaro-Winkler | Main judgment | Emphasizes prefix matches. Prefixes matter for tags (`dev/rust` vs `dev/ruby`) |
+| Levenshtein | Auxiliary (typo detection) | Strong against 1-2 character insertions, deletions, and substitutions (`rustts` → `rust`) |
 
 ```rust
 impl TagValidator {
     pub fn validate(&self, tag: &str) -> TagValidation {
-        // 完全一致チェック
+        // Exact-match check
         if self.existing_tags.contains(&tag.to_string()) {
             return TagValidation::Valid(tag.to_string());
         }
 
-        // ファジーマッチ: 類似タグを探す
+        // Fuzzy matching: look for similar tags
         let mut candidates: Vec<TagCandidate> = self.existing_tags.iter()
             .filter_map(|existing| {
                 let score = jaro_winkler(tag, existing);
@@ -178,7 +180,7 @@ impl TagValidator {
                     Some(TagCandidate {
                         tag: existing.clone(),
                         score,
-                        note_count: 0, // zk tag list から取得
+                        note_count: 0, // obtained from zk tag list
                     })
                 } else {
                     None
@@ -200,9 +202,9 @@ impl TagValidator {
 }
 ```
 
-### 階層タグの追加バリデーション
+### Additional validation for hierarchical tags
 
-スラッシュ階層タグには追加チェックを行う:
+Additional checks are performed for slash-hierarchy tags:
 
 ```rust
 pub fn validate_hierarchy(&self, tag: &str) -> Vec<HierarchyWarning> {
@@ -216,7 +218,7 @@ pub fn validate_hierarchy(&self, tag: &str) -> Vec<HierarchyWarning> {
         });
     }
 
-    // 親タグの存在チェック: "dev/rust/wasm" → "dev/rust" が存在するか
+    // Parent-tag existence check: for "dev/rust/wasm", check whether "dev/rust" exists
     for i in 1..parts.len() {
         let parent = parts[..i].join("/");
         if !self.existing_tags.iter().any(|t| t == &parent || t.starts_with(&format!("{}/", parent))) {
@@ -231,9 +233,9 @@ pub fn validate_hierarchy(&self, tag: &str) -> Vec<HierarchyWarning> {
 }
 ```
 
-## 統合: TagPipeline
+## Integration: TagPipeline
 
-3つのステージを統合したパイプライン:
+A pipeline integrating the three stages:
 
 ```rust
 pub struct TagPipeline {
@@ -244,13 +246,13 @@ pub struct TagPipeline {
 
 #[derive(Debug)]
 pub struct TagResult {
-    /// 正規化済みタグ (バリデーション通過分)
+    /// Normalized tags (those that passed validation)
     pub accepted: Vec<String>,
-    /// 要確認タグ (類似タグが見つかった)
+    /// Tags needing review (similar tags found)
     pub needs_review: Vec<TagReviewItem>,
-    /// 新規タグ (既存に存在しない)
+    /// New tags (not present in existing tags)
     pub new_tags: Vec<String>,
-    /// 適用された変換のログ
+    /// Log of applied transformations
     pub transformations: Vec<TagTransformation>,
 }
 
@@ -280,22 +282,22 @@ impl TagPipeline {
         for tag in input_tags {
             let original = tag.clone();
 
-            // Step 1: 正規化
+            // Step 1: normalization
             let normalized = self.normalizer.normalize(tag);
 
-            // Step 2: エイリアス解決
+            // Step 2: alias resolution
             let resolved = self.alias_map.resolve(&normalized);
 
-            // 変換ログ記録
+            // Record the transformation log
             if resolved != original {
                 result.transformations.push(TagTransformation {
                     original: original.clone(),
                     result: resolved.clone(),
-                    rules_applied: vec![], // 詳細は省略
+                    rules_applied: vec![], // details omitted
                 });
             }
 
-            // Step 3: バリデーション
+            // Step 3: validation
             match self.validator.validate(&resolved) {
                 TagValidation::Valid(tag) => {
                     result.accepted.push(tag);
@@ -318,9 +320,9 @@ impl TagPipeline {
 }
 ```
 
-## MCP Tool レスポンスへの統合
+## Integration into MCP tool responses
 
-`create_note` のレスポンスにバリデーション結果を含める:
+Include validation results in `create_note`'s response:
 
 ```json
 {
@@ -354,28 +356,28 @@ impl TagPipeline {
 }
 ```
 
-Claudeはこのレスポンスを受け取り、以下のように対話できる:
-- `needs_review` があれば「"rustts" は "rust" のタイポですか？」と確認
-- `new_tags` があれば「"clap-plugin" は新しいタグですが、作成しますか？」と確認
-- `transformations` は自動適用し、必要に応じて報告
+Claude receives this response and can interact as follows:
+- If there are `needs_review` items, ask: "Is \"rustts\" a typo of \"rust\"?"
+- If there are `new_tags` items, ask: "\"clap-plugin\" is a new tag; shall I create it?"
+- `transformations` are applied automatically and reported as needed
 
-## 設定ファイル
+## Configuration file
 
 ```toml
 # ~/.config/zk-mcp/config.toml
 
 [tags]
-# 正規化ルール (全てデフォルトで有効)
+# Normalization rules (all enabled by default)
 normalize_lowercase = true
 normalize_hyphen_separator = true
 normalize_collapse_hyphens = true
 normalize_trim_delimiters = true
 normalize_hierarchy = true
 
-# バリデーション
-similarity_threshold = 0.85   # ファジーマッチ閾値
-max_hierarchy_depth = 3       # 階層タグの最大深さ
-warn_on_new_tag = true        # 新規タグ作成時に警告
+# Validation
+similarity_threshold = 0.85   # fuzzy-match threshold
+max_hierarchy_depth = 3       # maximum depth of hierarchical tags
+warn_on_new_tag = true        # warn when creating a new tag
 
 [tags.aliases]
 typescript = "ts"
@@ -386,21 +388,21 @@ neovim = "nvim"
 bitwig-studio = "bitwig"
 ```
 
-## 追加 crate 依存
+## Additional crate dependencies
 
 ```toml
 [dependencies]
 strsim = "0.11"   # Jaro-Winkler, Levenshtein
-toml = "0.8"      # 設定ファイルパース
+toml = "0.8"      # configuration file parsing
 ```
 
-## ファイル構成への追加
+## Additions to the file layout
 
 ```
 src/
 ├── tags/
-│   ├── mod.rs          # TagPipeline (統合)
-│   ├── normalizer.rs   # 正規化ルール
-│   ├── alias.rs        # エイリアスマップ
-│   └── validator.rs    # バリデーション + ファジーマッチ
+│   ├── mod.rs          # TagPipeline (integration)
+│   ├── normalizer.rs   # normalization rules
+│   ├── alias.rs        # alias map
+│   └── validator.rs    # validation + fuzzy matching
 ```
