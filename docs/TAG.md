@@ -36,29 +36,17 @@ Input tags
 ## 1. Normalizer (normalization rules)
 
 Can be toggled on/off in the configuration file. All enabled by default.
+The rules are applied in the order: lowercase, hyphen separator, collapse
+hyphens, normalize hierarchy, trim delimiters.
 
 ```rust
-/// Tag normalization rules
+/// Tag normalization rules (one boolean per rule, from config)
 pub struct TagNormalizer {
-    rules: Vec<NormalizationRule>,
-}
-
-#[derive(Debug, Clone)]
-pub enum NormalizationRule {
-    /// Convert everything to lowercase: "TypeScript" → "typescript"
-    Lowercase,
-
-    /// Spaces and underscores to hyphens: "audio plugin" → "audio-plugin"
-    HyphenSeparator,
-
-    /// Collapse consecutive hyphens into one: "audio--plugin" → "audio-plugin"
-    CollapseHyphens,
-
-    /// Remove leading/trailing whitespace and hyphens: "-rust-" → "rust"
-    TrimDelimiters,
-
-    /// Normalize slash hierarchies: "dev//rust/" → "dev/rust"
-    NormalizeHierarchy,
+    lowercase: bool,
+    hyphen_separator: bool,
+    collapse_hyphens: bool,
+    trim_delimiters: bool,
+    normalize_hierarchy: bool,
 }
 ```
 
@@ -110,6 +98,8 @@ pub struct AliasMap {
 }
 
 impl AliasMap {
+    /// Resolve an alias to its canonical tag name.
+    /// Returns the input unchanged if no alias is found.
     pub fn resolve(&self, tag: &str) -> String {
         self.aliases.get(tag).cloned().unwrap_or_else(|| tag.to_string())
     }
@@ -128,8 +118,8 @@ categories.
 use strsim::jaro_winkler;
 
 pub struct TagValidator {
-    /// Existing tag list obtained from zk tag list
-    existing_tags: Vec<String>,
+    /// Existing tags with their use counts, from `zk tag list`
+    existing_tags: Vec<(String, u32)>,
     /// Fuzzy-match threshold (0.0 - 1.0)
     similarity_threshold: f64,  // default: 0.85
 }
@@ -145,11 +135,11 @@ pub enum TagValidation {
         candidates: Vec<TagCandidate>,
     },
 
-    /// Completely new tag → allow with a warning
+    /// Completely new tag (no similar tags found)
     NewTag(String),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct TagCandidate {
     pub tag: String,
     pub score: f64,     // Jaro-Winkler similarity
@@ -157,30 +147,27 @@ pub struct TagCandidate {
 }
 ```
 
-**Fuzzy-match algorithm selection:**
-
-| Algorithm | Use | Rationale |
-|---|---|---|
-| Jaro-Winkler | Main judgment | Emphasizes prefix matches. Prefixes matter for tags (`dev/rust` vs `dev/ruby`) |
-| Levenshtein | Auxiliary (typo detection) | Strong against 1-2 character insertions, deletions, and substitutions (`rustts` → `rust`) |
+**Fuzzy-match algorithm:** Jaro-Winkler is the sole criterion. It emphasizes
+prefix matches, which matter for tags (`dev/rust` vs `dev/ruby`), and
+candidates at or above the threshold are kept (top 3, by score).
 
 ```rust
 impl TagValidator {
     pub fn validate(&self, tag: &str) -> TagValidation {
-        // Exact-match check
-        if self.existing_tags.contains(&tag.to_string()) {
-            return TagValidation::Valid(tag.to_string());
+        // Exact match
+        if let Some((name, _)) = self.existing_tags.iter().find(|(name, _)| name == tag) {
+            return TagValidation::Valid(name.clone());
         }
 
-        // Fuzzy matching: look for similar tags
+        // Fuzzy match
         let mut candidates: Vec<TagCandidate> = self.existing_tags.iter()
-            .filter_map(|existing| {
+            .filter_map(|(existing, count)| {
                 let score = jaro_winkler(tag, existing);
                 if score >= self.similarity_threshold {
                     Some(TagCandidate {
                         tag: existing.clone(),
                         score,
-                        note_count: 0, // obtained from zk tag list
+                        note_count: *count,
                     })
                 } else {
                     None
@@ -188,50 +175,26 @@ impl TagValidator {
             })
             .collect();
 
-        candidates.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
+        candidates.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        candidates.truncate(3);
 
         if candidates.is_empty() {
             TagValidation::NewTag(tag.to_string())
         } else {
             TagValidation::SimilarFound {
                 input: tag.to_string(),
-                candidates: candidates.into_iter().take(3).collect(),
+                candidates,
             }
         }
     }
 }
 ```
 
-### Additional validation for hierarchical tags
+### Hierarchical tags
 
-Additional checks are performed for slash-hierarchy tags:
-
-```rust
-pub fn validate_hierarchy(&self, tag: &str) -> Vec<HierarchyWarning> {
-    let mut warnings = vec![];
-    let parts: Vec<&str> = tag.split('/').collect();
-
-    if parts.len() > 3 {
-        warnings.push(HierarchyWarning::TooDeep {
-            tag: tag.to_string(),
-            depth: parts.len(),
-        });
-    }
-
-    // Parent-tag existence check: for "dev/rust/wasm", check whether "dev/rust" exists
-    for i in 1..parts.len() {
-        let parent = parts[..i].join("/");
-        if !self.existing_tags.iter().any(|t| t == &parent || t.starts_with(&format!("{}/", parent))) {
-            warnings.push(HierarchyWarning::OrphanParent {
-                tag: tag.to_string(),
-                missing_parent: parent,
-            });
-        }
-    }
-
-    warnings
-}
-```
+Slash hierarchies are only normalized (stage 1 collapses `//` and strips a
+trailing `/`); the validator runs no depth or parent-existence checks.
+`max_hierarchy_depth` exists in config but nothing currently enforces it.
 
 ## Integration: TagPipeline
 
@@ -263,11 +226,10 @@ pub struct TagReviewItem {
     pub candidates: Vec<TagCandidate>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct TagTransformation {
     pub original: String,
     pub result: String,
-    pub rules_applied: Vec<String>,
 }
 
 impl TagPipeline {
@@ -288,12 +250,11 @@ impl TagPipeline {
             // Step 2: alias resolution
             let resolved = self.alias_map.resolve(&normalized);
 
-            // Record the transformation log
+            // Record the transformation
             if resolved != original {
                 result.transformations.push(TagTransformation {
                     original: original.clone(),
                     result: resolved.clone(),
-                    rules_applied: vec![], // details omitted
                 });
             }
 
@@ -320,6 +281,20 @@ impl TagPipeline {
 }
 ```
 
+## Where processed tags land
+
+The pipeline only classifies; storage follows the notebook's structure
+(template authority, not a fixed frontmatter format):
+
+- `create_note` / `smart_create_note`: when the notebook's zk template
+  carries a frontmatter block, `accepted` + `new_tags` merge into its
+  `tags` list. When it does not, they are appended as `#hashtag`s at the
+  foot of the note (existing hashtags are kept; missing ones are added).
+  No frontmatter block is ever created where the template has none.
+- `update_frontmatter`: `add_tags` merge into the frontmatter tag list
+  where the note has one, or as `#hashtag`s where it does not;
+  `remove_tags` remove from the list, or strip the `#tag` text.
+
 ## Integration into MCP tool responses
 
 Include validation results in `create_note`'s response:
@@ -330,16 +305,8 @@ Include validation results in `create_note`'s response:
   "tags": {
     "accepted": ["dev", "rust", "mcp"],
     "transformations": [
-      {
-        "original": "Rust",
-        "result": "rust",
-        "rules": ["lowercase"]
-      },
-      {
-        "original": "TypeScript",
-        "result": "ts",
-        "rules": ["lowercase", "alias: typescript → ts"]
-      }
+      { "original": "Rust", "result": "rust" },
+      { "original": "TypeScript", "result": "ts" }
     ],
     "needs_review": [
       {
@@ -361,6 +328,11 @@ Claude receives this response and can interact as follows:
 - If there are `new_tags` items, ask: "\"clap-plugin\" is a new tag; shall I create it?"
 - `transformations` are applied automatically and reported as needed
 
+Note: only `accepted` and `new_tags` are written to the note (merged and
+deduplicated). A `needs_review` tag is left out of the note entirely until
+the caller resubmits it; the pipeline result in the response is the only
+place it appears.
+
 ## Configuration file
 
 ```toml
@@ -376,8 +348,8 @@ normalize_hierarchy = true
 
 # Validation
 similarity_threshold = 0.85   # fuzzy-match threshold
-max_hierarchy_depth = 3       # maximum depth of hierarchical tags
-warn_on_new_tag = true        # warn when creating a new tag
+max_hierarchy_depth = 3       # parsed but currently unenforced (see Hierarchical tags)
+warn_on_new_tag = true        # parsed but currently unenforced
 
 [tags.aliases]
 typescript = "ts"
@@ -392,7 +364,7 @@ bitwig-studio = "bitwig"
 
 ```toml
 [dependencies]
-strsim = "0.11"   # Jaro-Winkler, Levenshtein
+strsim = "0.11"   # Jaro-Winkler
 toml = "0.8"      # configuration file parsing
 ```
 
