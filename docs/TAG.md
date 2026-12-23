@@ -192,9 +192,9 @@ impl TagValidator {
 
 ### Hierarchical tags
 
-Slash hierarchies are only normalized (stage 1 collapses `//` and strips a
-trailing `/`); the validator runs no depth or parent-existence checks.
-`max_hierarchy_depth` exists in config but nothing currently enforces it.
+Slash hierarchies are normalized in stage 1 (collapsing `//` and stripping a
+trailing `/`). No depth limit or parent-existence check is performed; zk
+treats tags as flat strings in any case.
 
 ## Integration: TagPipeline
 
@@ -205,9 +205,10 @@ pub struct TagPipeline {
     normalizer: TagNormalizer,
     alias_map: AliasMap,
     validator: TagValidator,
+    warn_on_new_tag: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct TagResult {
     /// Normalized tags (those that passed validation)
     pub accepted: Vec<String>,
@@ -217,6 +218,9 @@ pub struct TagResult {
     pub new_tags: Vec<String>,
     /// Log of applied transformations
     pub transformations: Vec<TagTransformation>,
+    /// Advisory notes (new tags when `warn_on_new_tag` is set).
+    /// Never blocks a tag by itself.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -239,6 +243,7 @@ impl TagPipeline {
             needs_review: vec![],
             new_tags: vec![],
             transformations: vec![],
+            warnings: vec![],
         };
 
         for tag in input_tags {
@@ -271,6 +276,9 @@ impl TagPipeline {
                     });
                 }
                 TagValidation::NewTag(tag) => {
+                    if self.warn_on_new_tag {
+                        result.warnings.push(format!("new tag \"{}\" not in existing tags", tag));
+                    }
                     result.new_tags.push(tag);
                 }
             }
@@ -348,8 +356,7 @@ normalize_hierarchy = true
 
 # Validation
 similarity_threshold = 0.85   # fuzzy-match threshold
-max_hierarchy_depth = 3       # parsed but currently unenforced (see Hierarchical tags)
-warn_on_new_tag = true        # parsed but currently unenforced
+warn_on_new_tag = true        # adds a warning for each new tag
 
 [tags.aliases]
 typescript = "ts"

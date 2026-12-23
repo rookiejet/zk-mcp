@@ -13,6 +13,7 @@ pub struct TagPipeline {
     normalizer: TagNormalizer,
     alias_map: AliasMap,
     validator: TagValidator,
+    warn_on_new_tag: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -25,6 +26,9 @@ pub struct TagResult {
     pub new_tags: Vec<String>,
     /// Transformations applied during normalization.
     pub transformations: Vec<TagTransformation>,
+    /// Advisory notes (new tags when `warn_on_new_tag` is set).
+    /// Never blocks a tag by itself.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -46,6 +50,7 @@ impl TagPipeline {
             normalizer: TagNormalizer::from_config(config),
             alias_map: AliasMap::from_config(config),
             validator: TagValidator::new(existing_tags, config.similarity_threshold),
+            warn_on_new_tag: config.warn_on_new_tag,
         }
     }
 
@@ -55,6 +60,7 @@ impl TagPipeline {
             needs_review: vec![],
             new_tags: vec![],
             transformations: vec![],
+            warnings: vec![],
         };
 
         for tag in input_tags {
@@ -77,7 +83,14 @@ impl TagPipeline {
                         candidates,
                     });
                 }
-                TagValidation::NewTag(t) => result.new_tags.push(t),
+                TagValidation::NewTag(t) => {
+                    if self.warn_on_new_tag {
+                        result
+                            .warnings
+                            .push(format!("new tag \"{}\" not in existing tags", t));
+                    }
+                    result.new_tags.push(t);
+                }
             }
         }
 
@@ -127,6 +140,30 @@ mod tests {
         let result = pipeline.process(&["brand-new-topic".to_string()]);
         assert!(result.new_tags.contains(&"brand-new-topic".to_string()));
         assert!(result.accepted.is_empty());
+    }
+
+    #[test]
+    fn test_pipeline_warn_on_new_tag() {
+        // Default config has warn_on_new_tag = true.
+        let pipeline = test_pipeline();
+        let result = pipeline.process(&["brand-new-topic".to_string()]);
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains("brand-new-topic")),
+            "expected a new-tag warning, got: {:?}",
+            result.warnings
+        );
+
+        let quiet = TagsConfig {
+            warn_on_new_tag: false,
+            ..Default::default()
+        };
+        let pipeline = TagPipeline::new(&quiet, vec![("rust".to_string(), 20)]);
+        let result = pipeline.process(&["brand-new-topic".to_string()]);
+        assert!(result.warnings.is_empty());
+        assert!(result.new_tags.contains(&"brand-new-topic".to_string()));
     }
 
     #[test]

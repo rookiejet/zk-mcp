@@ -56,7 +56,6 @@ pub struct TagsConfig {
     pub normalize_trim_delimiters: bool,
     pub normalize_hierarchy: bool,
     pub similarity_threshold: f64,
-    pub max_hierarchy_depth: usize,
     pub warn_on_new_tag: bool,
     pub aliases: HashMap<String, String>,
 }
@@ -84,7 +83,6 @@ impl Default for TagsConfig {
             normalize_trim_delimiters: true,
             normalize_hierarchy: true,
             similarity_threshold: 0.85,
-            max_hierarchy_depth: 3,
             warn_on_new_tag: true,
             aliases: HashMap::new(),
         }

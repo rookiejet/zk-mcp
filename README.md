@@ -97,7 +97,7 @@ Config file: `~/.config/zk-mcp/config.toml`
 | `general` | `max_content_length` | `10000` | Max characters returned per note |
 | `general` | `auto_backlinks` | `true` | Auto-fetch backlinks on read |
 | `tags` | `similarity_threshold` | `0.85` | Jaro-Winkler fuzzy match threshold |
-| `tags` | `max_hierarchy_depth` | `3` | Max tag nesting depth |
+| `tags` | `warn_on_new_tag` | `true` | Warn in the pipeline result for each new tag |
 | `tags.aliases` | — | — | Custom tag mappings (e.g., `typescript = "ts"`) |
 | `health` | `stub_threshold_words` | `50` | Min words for non-stub notes |
 
@@ -115,7 +115,7 @@ Priority: CLI args > environment variables > config file > defaults.
 | `get_backlinks` | Explore incoming and outgoing links for a note |
 | `create_note` | Create a new note from the notebook's zk template, with automatic tag normalization |
 | `append_note` | Append content to an existing note |
-| `notebook_health` | Check for stubs, orphans, and tagless notes |
+| `notebook_health` | Check for stubs, orphans, tagless notes, and broken links |
 | `tag_stats` | Tag statistics with co-occurrence analysis |
 | `find_related_context` | Find related notes by keyword with relevance scoring |
 

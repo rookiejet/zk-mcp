@@ -256,7 +256,7 @@ pub struct SmartCreateNoteParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct NotebookHealthParams {
-    /// Which checks to run. Options: "stubs", "orphans", "tagless". Default: all.
+    /// Which checks to run. Options: "stubs", "orphans", "tagless", "broken_links". Default: all.
     pub checks: Option<Vec<String>>,
     /// Maximum results per check category (default: 20).
     pub limit: Option<usize>,
@@ -607,11 +607,21 @@ impl ZkMcpServer {
             .filter(|n| n.tags.is_empty())
             .take(20)
             .collect();
+        let broken_links = self
+            .zk_runner
+            .list_notes(&ListOptions {
+                broken_links: true,
+                limit: Some(20),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
         let response = serde_json::json!({
             "stubs": stubs,
             "orphans": orphans,
             "tagless": tagless,
+            "broken_links": broken_links,
         });
         serde_json::to_string_pretty(&response)
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))
@@ -915,6 +925,7 @@ impl ZkMcpServer {
             sort: params.sort,
             limit: Some(params.limit.unwrap_or(self.config.general.default_limit)),
             orphan: params.orphan.unwrap_or(false),
+            broken_links: false,
         };
 
         let notes = self
@@ -1301,7 +1312,7 @@ impl ZkMcpServer {
 
     #[tool(
         name = "notebook_health",
-        description = "Run health checks on the notebook. Available checks: 'stubs' (short notes < threshold words), 'orphans' (no links), 'tagless' (no tags). Returns issues grouped by check type.",
+        description = "Run health checks on the notebook. Available checks: 'stubs' (short notes < threshold words), 'orphans' (no links), 'tagless' (no tags), 'broken_links' (notes containing links to missing notes). Returns issues grouped by check type.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     pub async fn notebook_health(
@@ -1315,6 +1326,7 @@ impl ZkMcpServer {
                 "stubs".to_string(),
                 "orphans".to_string(),
                 "tagless".to_string(),
+                "broken_links".to_string(),
             ]
         });
 
@@ -1323,6 +1335,7 @@ impl ZkMcpServer {
         let run_stubs = checks.iter().any(|c| c == "stubs");
         let run_orphans = checks.iter().any(|c| c == "orphans");
         let run_tagless = checks.iter().any(|c| c == "tagless");
+        let run_broken_links = checks.iter().any(|c| c == "broken_links");
 
         // Fetch all notes for stubs/tagless checks (shared query)
         let all_notes = if run_stubs || run_tagless {
@@ -1378,6 +1391,23 @@ impl ZkMcpServer {
             response.insert(
                 "tagless".to_string(),
                 serde_json::to_value(&tagless).unwrap_or_default(),
+            );
+        }
+
+        if run_broken_links {
+            let opts = ListOptions {
+                broken_links: true,
+                limit: Some(limit),
+                ..Default::default()
+            };
+            let broken = self
+                .zk_runner
+                .list_notes(&opts)
+                .await
+                .map_err(|e| e.to_string())?;
+            response.insert(
+                "broken_links".to_string(),
+                serde_json::to_value(&broken).unwrap_or_default(),
             );
         }
 
@@ -3004,7 +3034,9 @@ impl ServerHandler for ZkMcpServer {
                 uri: "zk://health".into(),
                 name: "health".into(),
                 title: Some("Notebook health".into()),
-                description: Some("Health check: stubs, orphans, tagless notes".into()),
+                description: Some(
+                    "Health check: stubs, orphans, tagless and broken-link notes".into(),
+                ),
                 mime_type: Some("application/json".into()),
                 size: None,
                 icons: None,

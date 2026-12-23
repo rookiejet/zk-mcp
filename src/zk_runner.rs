@@ -73,6 +73,7 @@ pub struct ListOptions {
     pub sort: Option<String>,
     pub limit: Option<usize>,
     pub orphan: bool,
+    pub broken_links: bool,
 }
 
 impl ZkRunner {
@@ -165,6 +166,9 @@ impl ZkRunner {
         }
         if opts.orphan {
             args.push("--orphan".to_string());
+        }
+        if opts.broken_links {
+            args.push("--broken-links".to_string());
         }
         if let Some(path) = &opts.path {
             args.push(path.clone());

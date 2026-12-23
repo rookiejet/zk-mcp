@@ -372,15 +372,17 @@ Provided as an independent tool for detailed link-graph analysis, in addition to
 #### 9. `notebook_health` — notebook health check
 
 ```
-Input: checks? (stubs | orphans | tagless; default: all), limit? (default: 20)
+Input: checks? (stubs | orphans | tagless | broken_links; default: all), limit? (default: 20)
 Implementation:
-  stubs:    list notes sorted by word count, keep those under the configured threshold
-  orphans:  zk list --orphan
-  tagless:  keep listed notes whose tags are empty
+  stubs:        list notes sorted by word count, keep those under the configured threshold
+  orphans:      zk list --orphan
+  tagless:      keep listed notes whose tags are empty
+  broken_links: zk list --broken-links (notes containing links to missing notes)
 Output: {
-    stubs?:   [{ path, title, created, modified, word_count, tags, snippet }],
-    orphans?: [{ path, title, created, modified, word_count, tags, snippet }],
-    tagless?: [{ path, title, created, modified, word_count, tags, snippet }]
+    stubs?:        [{ path, title, created, modified, word_count, tags, snippet }],
+    orphans?:      [{ path, title, created, modified, word_count, tags, snippet }],
+    tagless?:      [{ path, title, created, modified, word_count, tags, snippet }],
+    broken_links?: [{ path, title, created, modified, word_count, tags, snippet }]
   }
 ```
 
@@ -448,8 +450,7 @@ bitwig-studio = "bitwig"
 ### Validator (fuzzy matching)
 
 - Main judgment with Jaro-Winkler (threshold 0.85)
-- Parent-existence check for hierarchical tags, depth limit (max 3)
-- Result: `accepted` / `needs_review` (with candidates) / `new_tag` (warning)
+- Result: `accepted` / `needs_review` (with candidates) / `new_tag` (warning when `warn_on_new_tag` is set)
 
 ---
 
@@ -547,7 +548,6 @@ normalize_trim_delimiters = true
 normalize_hierarchy = true
 # Validation
 similarity_threshold = 0.85
-max_hierarchy_depth = 3
 warn_on_new_tag = true
 
 [tags.aliases]
@@ -717,7 +717,7 @@ in `src/access.rs`); a tool that is not offered cannot be called.
 **Goal**: knowledge-structure analysis and maintenance
 
 - [ ] **Tools**:
-  - [ ] `notebook_health` (stubs, orphans, tagless)
+  - [ ] `notebook_health` (stubs, orphans, tagless, broken_links)
   - [ ] `tag_stats` (statistics, co-occurrence analysis)
   - [ ] `find_related_context` (keyword-based related note search)
 - [ ] **Resources**:
